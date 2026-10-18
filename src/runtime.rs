@@ -15,7 +15,7 @@
 use crate::config::{Config, ResolvedRoute};
 use crate::domain::ProviderId;
 use crate::meter::PriceTable;
-use crate::quota::{QuotaProbe, probe_for};
+use crate::quota::{QuotaProbe, probe_for_with_plan};
 use crate::tier::{Schedule, TierKey};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -49,7 +49,11 @@ impl Runtime {
         // redirected to an address that came in with a request.
         let mut probes: HashMap<ProviderId, Arc<dyn QuotaProbe>> = HashMap::new();
         for (provider, adapter, base_url) in config.probe_targets() {
-            if let Some(p) = probe_for(adapter, &base_url) {
+            let plan_monthly_credits = config
+                .providers
+                .get(&provider)
+                .and_then(|provider| provider.plan_monthly_credits);
+            if let Some(p) = probe_for_with_plan(adapter, &base_url, plan_monthly_credits) {
                 probes.insert(provider, p);
             }
         }

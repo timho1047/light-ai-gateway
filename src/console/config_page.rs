@@ -150,6 +150,58 @@ pub fn render(view: &ConfigView) -> String {
                 ],
                 s,
             );
+            if cfg.adapter == QuotaAdapter::CommandCode {
+                form::render_all(
+                    body,
+                    &[Field::new(
+                        &["providers", provider.as_str(), "plan_monthly_credits"],
+                        s.config_plan_credits,
+                        cfg.plan_monthly_credits.map(fnum).unwrap_or_default(),
+                    )],
+                    s,
+                );
+            }
+            if cfg.adapter == QuotaAdapter::CommandCode || !cfg.model_weights.is_empty() {
+                subhead(body, s.config_model_weights);
+                if cfg.model_weights.is_empty() {
+                    let _ = write!(body, r#"<div class="hint">{}</div>"#, esc(s.config_no_model_weights));
+                } else {
+                    let _ = write!(
+                        body,
+                        r#"<table class="table"><thead><tr><th>{}</th><th>{}</th><th></th></tr></thead><tbody>"#,
+                        esc(s.config_model),
+                        esc(s.config_weight),
+                    );
+                    for (model, weight) in &cfg.model_weights {
+                        let path = ["providers", provider.as_str(), "model_weights", model.as_str()];
+                        let _ = write!(body, r#"<tr><td class="mono">{}</td><td>"#, esc(model));
+                        leaf_input(body, &path, &fnum(*weight));
+                        body.push_str("</td><td>");
+                        let payload = serde_json::json!({
+                            "provider": provider,
+                            "model": model
+                        })
+                        .to_string();
+                        remove_button(body, "remove_model_weight", &payload, s);
+                        body.push_str("</td></tr>");
+                    }
+                    body.push_str("</tbody></table>");
+                }
+                let _ = write!(
+                    body,
+                    r#"<div class="hint">{}</div>"#,
+                    esc(s.config_model_weight_hint)
+                );
+                let payload = serde_json::json!({ "provider": provider }).to_string();
+                add_form(
+                    body,
+                    "add_model_weight",
+                    s.config_add_model_weight,
+                    &payload,
+                    "model",
+                    &[("model", s.config_model), ("weight", s.config_weight)],
+                );
+            }
             for (id, account) in &cfg.accounts {
                 subhead(body, &format!("providers.{provider}.accounts.{id}"));
                 account_fields(body, provider, id, account, &cfg.currency, s);
@@ -1137,5 +1189,29 @@ mod tab_layout_tests {
         let html = render(&plain);
         assert!(!html.contains("data-config-tab=\"raw\""));
         assert!(!html.contains("config-panel-raw"));
+    }
+
+    #[test]
+    fn command_code_plan_and_model_weights_are_editable() {
+        let toml = r#"
+[providers.commandcode]
+adapter = "command-code"
+base_url = "https://api.commandcode.ai/provider/v1"
+probe_base_url = "https://api.commandcode.ai"
+plan_monthly_credits = 70
+
+[providers.commandcode.accounts.acc-1]
+key = "k"
+
+[providers.commandcode.model_weights]
+"deepseek/deepseek-v4.1-flash" = 0.875
+"#;
+        let config = Config::from_toml_str(toml).expect("config");
+        let html = render(&view(&config, "redacted"));
+        assert!(html.contains("plan_monthly_credits"));
+        assert!(html.contains("Model credit weights"));
+        assert!(html.contains("deepseek/deepseek-v4.1-flash"));
+        assert!(html.contains("0.875"));
+        assert!(html.contains("add_model_weight"));
     }
 }

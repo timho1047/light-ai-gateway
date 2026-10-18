@@ -578,7 +578,7 @@
             var name = inputs[i2].getAttribute("data-add-field");
             var text = inputs[i2].value.trim();
             if (!text) { continue; }
-            filled[name] = (name === "input" || name === "output" || name === "cache_read")
+            filled[name] = (name === "input" || name === "output" || name === "cache_read" || name === "weight")
               ? Number(text)
               : text;
           }

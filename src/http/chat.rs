@@ -423,6 +423,9 @@ pub(super) async fn chat_completions(
         // marked as a truncated stream for missing a terminator that a JSON
         // body never had.
         let is_sse = content_type.contains("text/event-stream");
+        let budget_weight = runtime
+            .config()
+            .budget_weight(&reservation.provider, &reservation.model);
         let finalizer = Finalizer {
             backend: state.request.clone(),
             runtime: runtime.clone(),
@@ -432,6 +435,7 @@ pub(super) async fn chat_completions(
             provider_request_id,
             currency: account.currency.clone(),
             credit_multiplier: account.credit_multiplier,
+            budget_weight,
             coverage,
             attempt_no,
             started_at,
@@ -602,7 +606,7 @@ fn record_attempt_failure(
     backend.record_failure(reservation, class, retry_after, None, attempt);
 }
 
-fn estimate_request_cost(
+pub(super) fn estimate_request_cost(
     backend: &dyn RequestBackend,
     runtime: &Runtime,
     provider: &str,
@@ -621,12 +625,15 @@ fn estimate_request_cost(
         ..Default::default()
     };
     let tier = backend.tier_at(runtime, provider, model);
-    backend
+    // The gate is denominated in provider budget units, not necessarily USD:
+    // Command Code's model weights say how many plan credits one USD consumes.
+    let raw = backend
         .estimate_cost(runtime, provider, model, &tier, &probe, Decimal::ONE)
         // One shared definition of "unknown model" across the whole request
         // path: two different fallback constants would mean the gate and the
         // finalizer disagreed about what a request costs.
-        .unwrap_or_else(|| crate::meter::conservative_estimate(&probe, Decimal::ONE))
+        .unwrap_or_else(|| crate::meter::conservative_estimate(&probe, Decimal::ONE));
+    raw * runtime.config().budget_weight(provider, model)
 }
 
 fn session_key(headers: &HeaderMap, body: &Value) -> Option<String> {
@@ -676,6 +683,8 @@ pub(super) struct Finalizer {
     pub(super) provider_request_id: Option<String>,
     pub(super) currency: String,
     pub(super) credit_multiplier: Decimal,
+    /// Plan credits consumed per unit of the account's billing currency.
+    pub(super) budget_weight: Decimal,
     pub(super) coverage: GateClass,
     pub(super) attempt_no: u32,
     pub(super) started_at: OffsetDateTime,
@@ -760,6 +769,7 @@ impl RelayStream {
             crate::meter::compute_tps(result.usage.completion_tokens, first, Instant::now())
         });
         let billed = self.bytes_sent > 0 || result.usage.measured;
+        let budget_cost = cost * f.budget_weight;
 
         let attempt = AttemptRecord {
             request_id: f.request_id.clone(),
@@ -796,7 +806,7 @@ impl RelayStream {
             provider_request_id: f.provider_request_id.clone(),
         };
         f.backend
-            .record_success(f.reservation, &result.usage, cost, attempt, record);
+            .record_success(f.reservation, &result.usage, budget_cost, attempt, record);
     }
 }
 

@@ -144,7 +144,7 @@ pub trait RequestBackend: RuntimeSource {
         &self,
         reservation: Reservation,
         usage: &TokenUsage,
-        cost: Decimal,
+        budget_cost: Decimal,
         attempt: AttemptRecord,
         record: RequestRecord,
     );
@@ -449,12 +449,12 @@ impl RequestBackend for GatewayBackend {
         &self,
         reservation: Reservation,
         usage: &TokenUsage,
-        cost: Decimal,
+        budget_cost: Decimal,
         attempt: AttemptRecord,
         record: RequestRecord,
     ) {
         self.gateway
-            .record_success(reservation, usage, cost, attempt, record);
+            .record_success(reservation, usage, budget_cost, attempt, record);
     }
 
     fn record_failure(

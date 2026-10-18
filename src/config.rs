@@ -375,6 +375,15 @@ pub struct ProviderConfig {
     pub currency: String,
     #[serde(default)]
     pub credit_multiplier: Option<f64>,
+    /// The plan's included monthly credits, in plan-credit units. Command Code
+    /// reports what is left but not the cap; this lets the quota probe build a
+    /// real Monthly gate instead of inferring one from mixed-unit spend.
+    #[serde(default)]
+    pub plan_monthly_credits: Option<f64>,
+    /// Per-model plan-credit weight: plan credits consumed per USD of raw
+    /// usage. Missing models use 1.0 (the policy default).
+    #[serde(default)]
+    pub model_weights: BTreeMap<String, f64>,
     /// Whether this provider's accounts may spend real money, when the answer
     /// differs from `[policy] allow_metered`.
     ///
@@ -856,6 +865,35 @@ impl Config {
                     format!("provider {name}: credit_multiplier must be finite and > 0, got {m}"),
                 ));
             }
+            if let Some(m) = p.plan_monthly_credits
+                && (!m.is_finite() || m <= 0.0)
+            {
+                return Some(ConfigViolation::new(
+                    "plan_monthly_credits_invalid",
+                    format!("providers.{name}.plan_monthly_credits"),
+                    format!(
+                        "provider {name}: plan_monthly_credits must be finite and > 0, got {m}"
+                    ),
+                ));
+            }
+            for (model, weight) in &p.model_weights {
+                if model.trim().is_empty() {
+                    return Some(ConfigViolation::new(
+                        "model_weight_model_empty",
+                        format!("providers.{name}.model_weights"),
+                        format!("provider {name}: a model weight has an empty model name"),
+                    ));
+                }
+                if !weight.is_finite() || *weight <= 0.0 {
+                    return Some(ConfigViolation::new(
+                        "model_weight_invalid",
+                        format!("providers.{name}.model_weights.{model}"),
+                        format!(
+                            "provider {name}: model weight for {model} must be finite and > 0, got {weight}"
+                        ),
+                    ));
+                }
+            }
             for (acct, a) in &p.accounts {
                 let Some(m) = a.credit_multiplier else {
                     continue;
@@ -1099,6 +1137,18 @@ impl Config {
             .iter()
             .map(|(name, p)| (name.clone(), p.adapter, p.probe_base()))
             .collect()
+    }
+
+    /// Plan credits consumed per USD of raw usage for one model. Missing
+    /// weights are 1.0: the previous account-level behaviour, and the safe
+    /// neutral for providers that do not use weighted credits.
+    pub fn budget_weight(&self, provider: &str, model: &str) -> rust_decimal::Decimal {
+        self.providers
+            .get(provider)
+            .and_then(|p| p.model_weights.get(model))
+            .and_then(|weight| rust_decimal::Decimal::try_from(*weight).ok())
+            .filter(|weight| weight.is_sign_positive() && !weight.is_zero())
+            .unwrap_or(rust_decimal::Decimal::ONE)
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -2156,5 +2206,59 @@ base_url = "https://api.xkiro.com/v1"
              start and end are the same"
         );
         assert_eq!(validate_message(&cfg), v.message);
+    }
+
+    #[test]
+    fn command_code_plan_credits_and_model_weights_parse() {
+        let cfg = Config::from_toml_str(
+            r#"
+[providers.commandcode]
+adapter = "command-code"
+base_url = "https://api.commandcode.ai/provider/v1"
+probe_base_url = "https://api.commandcode.ai"
+plan_monthly_credits = 70
+[providers.commandcode.model_weights]
+"deepseek/deepseek-v4.1-flash" = 0.875
+"inclusionai/ling-3.1-flash" = 0.7
+[providers.commandcode.accounts.a]
+key = "k"
+[routes]
+"deepseek/deepseek-v4.1-flash" = "commandcode"
+"#,
+        )
+        .expect("valid config");
+        let provider = cfg.providers.get("commandcode").unwrap();
+        assert_eq!(provider.plan_monthly_credits, Some(70.0));
+        assert_eq!(
+            cfg.budget_weight("commandcode", "deepseek/deepseek-v4.1-flash"),
+            Decimal::new(875, 3)
+        );
+        assert_eq!(
+            cfg.budget_weight("commandcode", "inclusionai/ling-3.1-flash"),
+            Decimal::new(7, 1)
+        );
+        assert_eq!(
+            cfg.budget_weight("commandcode", "unknown/model"),
+            Decimal::ONE,
+            "unknown models use the neutral weight"
+        );
+    }
+
+    #[test]
+    fn an_invalid_plan_or_model_weight_is_refused() {
+        let mut cfg = cfg_with_two_providers();
+        cfg.providers.get_mut("xkiro").unwrap().plan_monthly_credits = Some(0.0);
+        let v = violation_of(&cfg);
+        assert_eq!(v.code, "plan_monthly_credits_invalid");
+
+        let mut cfg = cfg_with_two_providers();
+        cfg.providers
+            .get_mut("xkiro")
+            .unwrap()
+            .model_weights
+            .insert("m".to_string(), -1.0);
+        let v = violation_of(&cfg);
+        assert_eq!(v.code, "model_weight_invalid");
+        assert_eq!(v.field, "providers.xkiro.model_weights.m");
     }
 }

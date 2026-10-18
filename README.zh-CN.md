@@ -162,6 +162,9 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 引用它。监听器一旦能被 loopback 之外访问，就需要一把本地 token 保护；设 `server.local_key`
 后要求客户端携带。详见[凭据](docs/credentials.zh-CN.md)。
 
+Command Code 用户还需要设置 `providers.commandcode.plan_monthly_credits` 和每模型 credit
+权重；控制台可以直接编辑这两项，不需要碰 raw TOML。见 [Command Code 套餐 credits](docs/command-code.zh-CN.md)。
+
 控制台的表单把改动应用到运行中的进程，不打断在途请求。只在重启后生效的设置（`listen`、
 `db_path`、`max_body_bytes`）会标成仅重启，而不是被默默忽略。控制台从不改写它不认识的
 注释和键。访问与重载的完整契约见[控制台文档](docs/web-ui.zh-CN.md)。
@@ -214,6 +217,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - [HTTP API](docs/api.zh-CN.md)
 - [凭据与 macOS 钥匙串](docs/credentials.zh-CN.md)
 - [价格、学到的价与漂移](docs/prices.zh-CN.md)
+- [Command Code 套餐 credits 与模型权重](docs/command-code.zh-CN.md)
 - [路由与两种配额](docs/routing.zh-CN.md)
 - [运维与排障](docs/operations.zh-CN.md)
 - [GET /v1/usage 契约](docs/usage-endpoint.zh-CN.md)

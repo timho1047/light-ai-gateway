@@ -186,7 +186,7 @@ impl Gateway {
         &self,
         reservation: Reservation,
         usage: &TokenUsage,
-        cost: Decimal,
+        budget_cost: Decimal,
         attempt: AttemptRecord,
         record: RequestRecord,
     ) {
@@ -196,7 +196,7 @@ impl Gateway {
         let provider = reservation.provider.clone();
         let model = reservation.model.clone();
         let tier = reservation.tier.clone();
-        reservation.settle(cost, true);
+        reservation.settle(budget_cost, true);
         self.pool.note_activity();
         self.observe_usage(&provider, &model, tier, usage);
         // Standing contract with the store: persist the ledger after EVERY

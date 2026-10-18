@@ -403,16 +403,16 @@ impl RequestBackend for FakeBackend {
         &self,
         reservation: Reservation,
         usage: &TokenUsage,
-        cost: Decimal,
+        budget_cost: Decimal,
         attempt: AttemptRecord,
         record: RequestRecord,
     ) {
         let plan = reservation.plan().clone();
-        reservation.settle(cost, true);
+        reservation.settle(budget_cost, true);
         self.successes.lock().unwrap().push(RecordedSuccess {
             plan,
             usage: usage.clone(),
-            cost,
+            cost: record.cost,
             attempt,
             record,
         });
@@ -1404,6 +1404,7 @@ async fn dropping_the_relay_records_a_partial_aborted_request() {
         provider_request_id: None,
         currency: "USD".to_string(),
         credit_multiplier: Decimal::ONE,
+        budget_weight: Decimal::ONE,
         coverage: GateClass::Covered,
         attempt_no: 1,
         started_at: now(),
@@ -3791,4 +3792,75 @@ async fn key_mutations_require_the_console_guards() {
         .unwrap();
     assert_ne!(response.status(), 200);
     assert!(fake.credentials.get("mock", "a1").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_model_weight_can_be_added_and_removed_through_apply() {
+    let (addr, fake, path, dir) = apply_router().await;
+    let add = serde_json::json!({
+        "fingerprint": crate::config_doc::fingerprint(APPLY_TOML),
+        "draft": [{
+            "action": "add_model_weight",
+            "provider": "mock",
+            "model": "mock/model",
+            "weight": 0.5
+        }]
+    });
+    let response = client_apply(&addr, &add).await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(on_disk.contains("[providers.mock.model_weights]"));
+    let published = fake.applied.lock().unwrap().clone().expect("published");
+    assert_eq!(published.providers["mock"].model_weights["mock/model"], 0.5);
+
+    let remove = serde_json::json!({
+        "fingerprint": crate::config_doc::fingerprint(&on_disk),
+        "draft": [{
+            "action": "remove_model_weight",
+            "provider": "mock",
+            "model": "mock/model"
+        }]
+    });
+    let response = client_apply(&addr, &remove).await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("model_weights")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_model_weight_scales_the_gate_estimate_but_not_the_price() {
+    let base = priced_config("http://127.0.0.1:1", 1.0, 2.0);
+    let mut weighted = base.clone();
+    weighted
+        .providers
+        .get_mut("mock")
+        .unwrap()
+        .model_weights
+        .insert("mock/model".to_string(), 0.5);
+    let plain = fake_backend_with_config(base);
+    let weighted = fake_backend_with_config(weighted);
+    let body = json!({
+        "model": "mock/model",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let plain_estimate = crate::http::chat::estimate_request_cost(
+        plain.as_ref(),
+        &plain.runtime(),
+        "mock",
+        "mock/model",
+        &body,
+    );
+    let weighted_estimate = crate::http::chat::estimate_request_cost(
+        weighted.as_ref(),
+        &weighted.runtime(),
+        "mock",
+        "mock/model",
+        &body,
+    );
+    assert_eq!(weighted_estimate, plain_estimate * Decimal::new(5, 1));
 }

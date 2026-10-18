@@ -58,6 +58,8 @@ pub(crate) struct DraftEntry {
     tz: Option<String>,
     #[serde(default)]
     index: Option<usize>,
+    #[serde(default)]
+    weight: Option<f64>,
 }
 
 fn required(value: Option<String>, message: &str) -> std::result::Result<String, String> {
@@ -162,6 +164,27 @@ fn draft_actions(entries: Vec<DraftEntry>) -> std::result::Result<Vec<DraftActio
                 index: entry
                     .index
                     .ok_or_else(|| "a schedule needs its index".to_string())?,
+            }),
+            "add_model_weight" => {
+                let provider = required(entry.provider, "a model weight needs a provider")?;
+                let model = required(entry.model, "a model weight needs a model")?;
+                let weight = entry
+                    .weight
+                    .filter(|weight| weight.is_finite() && *weight > 0.0)
+                    .ok_or_else(|| "a model weight must be finite and > 0".to_string())?;
+                actions.push(DraftAction::Set(DraftChange {
+                    path: vec![
+                        "providers".to_string(),
+                        provider,
+                        "model_weights".to_string(),
+                        model,
+                    ],
+                    value: weight.to_string(),
+                }));
+            }
+            "remove_model_weight" => actions.push(DraftAction::RemoveModelWeight {
+                provider: required(entry.provider, "a model weight needs a provider")?,
+                model: required(entry.model, "a model weight needs a model")?,
             }),
             other => return Err(format!("unknown draft action {other}")),
         }

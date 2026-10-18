@@ -141,6 +141,8 @@ the OS credential store               provider API keys
 
 Keys are never stored in the file by default: `lgw keys add` puts them in the OS store, and the config refers to them by provider/account name. A local token protects the listener when it is reachable beyond loopback; set `server.local_key` to require it from clients. Details in [credentials](docs/credentials.md).
 
+Command Code users also set `providers.commandcode.plan_monthly_credits` and the per-model credit weights; the console edits both without raw TOML. See [Command Code plan credits](docs/command-code.md).
+
 The console's form applies changes to the running process without dropping in-flight requests. Settings that only take effect on restart (`listen`, `db_path`, `max_body_bytes`) are shown as restart-only rather than silently ignored. The console never rewrites comments or keys it does not understand. The full access and reload contract is in [the console docs](docs/web-ui.md).
 
 ## Console and operations
@@ -188,6 +190,7 @@ More symptoms and fixes: [operations](docs/operations.md).
 - [HTTP API](docs/api.md)
 - [Credentials and the macOS keychain](docs/credentials.md)
 - [Prices, learned rates and drift](docs/prices.md)
+- [Command Code plan credits and model weights](docs/command-code.md)
 - [Routing and the two kinds of quota](docs/routing.md)
 - [Operations and troubleshooting](docs/operations.md)
 - [GET /v1/usage contract](docs/usage-endpoint.md)

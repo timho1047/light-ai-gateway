@@ -250,6 +250,10 @@ pub enum DraftAction {
         model: String,
         index: usize,
     },
+    RemoveModelWeight {
+        provider: String,
+        model: String,
+    },
 }
 
 impl ConfigDocument {
@@ -316,6 +320,11 @@ impl ConfigDocument {
                 } => {
                     document = rebuilt(document)
                         .remove_schedule(provider, model, *index)?
+                        .document;
+                }
+                DraftAction::RemoveModelWeight { provider, model } => {
+                    document = rebuilt(document)
+                        .remove_model_weight(provider, model)?
                         .document;
                 }
             }
@@ -654,6 +663,46 @@ impl ConfigDocument {
             schedules.remove(index);
             if schedules.is_empty() {
                 table.remove("schedules");
+            }
+            Ok(())
+        })
+    }
+
+    pub fn remove_model_weight(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<ConfigDocument, DraftError> {
+        self.mutate(|document| {
+            let providers = document
+                .get_mut("providers")
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(|| DraftError {
+                    field: "providers".to_string(),
+                    message: "no providers configured".to_string(),
+                })?;
+            let provider_table = providers
+                .get_mut(provider)
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(|| DraftError {
+                    field: format!("providers.{provider}"),
+                    message: "no such provider".to_string(),
+                })?;
+            let weights = provider_table
+                .get_mut("model_weights")
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(|| DraftError {
+                    field: format!("providers.{provider}.model_weights"),
+                    message: "no model weights configured".to_string(),
+                })?;
+            if weights.remove(model).is_none() {
+                return Err(DraftError {
+                    field: format!("providers.{provider}.model_weights.{model}"),
+                    message: "no weight for this model".to_string(),
+                });
+            }
+            if weights.is_empty() {
+                provider_table.remove("model_weights");
             }
             Ok(())
         })

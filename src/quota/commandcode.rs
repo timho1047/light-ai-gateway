@@ -24,7 +24,7 @@
 
 use super::{
     ProbeError, ProbeOutcome, QuotaProbe, get_body, get_json, json_money, json_scalar_string,
-    json_timestamp, json_truthy, sat_add,
+    json_timestamp, json_truthy, sat_add, sat_sub,
 };
 use crate::accounts::gate;
 use crate::domain::{Account, Gate, GateKind};
@@ -43,11 +43,25 @@ pub(crate) const SUMMARY_PATH: &str = "/alpha/usage/summary";
 pub struct CommandCodeProbe {
     /// Pinned probe host, from configuration.
     pub base_url: String,
+    /// Included monthly credits in plan-credit units, when configured. The
+    /// credits endpoint reports what is left but not the cap.
+    pub plan_monthly_credits: Option<Decimal>,
 }
 
 impl CommandCodeProbe {
     pub fn new(base_url: String) -> Self {
-        CommandCodeProbe { base_url }
+        CommandCodeProbe {
+            base_url,
+            plan_monthly_credits: None,
+        }
+    }
+
+    pub fn with_plan(base_url: String, plan_monthly_credits: Option<f64>) -> Self {
+        CommandCodeProbe {
+            base_url,
+            plan_monthly_credits: plan_monthly_credits
+                .and_then(|value| Decimal::try_from(value).ok()),
+        }
     }
 }
 
@@ -64,10 +78,20 @@ pub(crate) struct Period {
 /// period_spend is the spend attributed to the current period (None when the
 /// period could not be established). Without it there is no honest way to
 /// compare spend against a monthly allowance, so the monthly gate is omitted.
+#[cfg(test)]
 pub(crate) fn outcome_from_credits_body(
     body: &str,
     period_spend: Option<Decimal>,
     period_end: Option<OffsetDateTime>,
+) -> Result<ProbeOutcome, ProbeError> {
+    outcome_from_credits_body_with_plan(body, period_spend, period_end, None)
+}
+
+pub(crate) fn outcome_from_credits_body_with_plan(
+    body: &str,
+    period_spend: Option<Decimal>,
+    period_end: Option<OffsetDateTime>,
+    plan_monthly_credits: Option<Decimal>,
 ) -> Result<ProbeOutcome, ProbeError> {
     let value: Value = serde_json::from_str(body).map_err(|_| {
         ProbeError::new("command-code /alpha/billing/credits: response is not valid JSON")
@@ -129,9 +153,26 @@ pub(crate) fn outcome_from_credits_body(
     // to a month -- while the account still has credit. The capacity of the
     // window is spend-so-far plus what is left; `used` stays the real spend so
     // the router keeps seeing true utilisation.
-    if let (Some(credits), Some(spend)) = (credits, period_spend)
+    if let Some(plan) = plan_monthly_credits {
+        match credits
+            .and_then(|credits| credits.get("monthlyCredits"))
+            .and_then(json_money)
+        {
+            Some(remaining) => {
+                let used = sat_sub(plan, remaining).max(Decimal::ZERO);
+                gates.push(gate(GateKind::Monthly, plan, used, period_end));
+            }
+            None => tracing::warn!(
+                "command-code plan_monthly_credits is configured but the credits response has no monthlyCredits; the monthly allowance was not evaluated"
+            ),
+        }
+    } else if let (Some(credits), Some(spend)) = (credits, period_spend)
         && let Some(monthly_remaining) = credits.get("monthlyCredits").and_then(json_money)
     {
+        // Legacy fallback for configurations that do not declare the plan cap.
+        // The two values are only comparable when the provider's summary is in
+        // plan-credit units; configuring plan_monthly_credits avoids this
+        // inference.
         gates.push(gate(
             GateKind::Monthly,
             sat_add(spend, monthly_remaining),
@@ -395,10 +436,11 @@ impl QuotaProbe for CommandCodeProbe {
             None => None,
         };
 
-        outcome_from_credits_body(
+        outcome_from_credits_body_with_plan(
             &credits_body,
             period_spend,
             period.as_ref().and_then(|p| p.end),
+            self.plan_monthly_credits,
         )
     }
 }
@@ -1005,6 +1047,32 @@ mod tests {
             err.message.contains("not valid JSON"),
             "got {:?}",
             err.message
+        );
+    }
+
+    #[test]
+    fn configured_plan_monthly_credits_builds_the_monthly_cap_in_credits() {
+        let body = r#"{
+          "credits": { "monthlyCredits": 42.963618111, "purchasedCredits": 0 },
+          "windowLimits": {
+            "fiveHour": { "cap": 14, "used": 0, "exceeded": false, "resetAt": 0 },
+            "weekly": { "cap": 35, "used": 27.036381889, "exceeded": false, "resetAt": 1792480974937 }
+          }
+        }"#;
+        let outcome = outcome_from_credits_body_with_plan(
+            body,
+            Some(parse_money("27.2114654462").unwrap()),
+            parse_timestamp("2026-11-13T04:09:03Z"),
+            Some(parse_money("70").unwrap()),
+        )
+        .expect("recorded GOAT payload must parse");
+        let monthly = gate_of(&outcome, GateKind::Monthly).expect("monthly gate");
+        assert_eq!(monthly.cap, parse_money("70").unwrap());
+        assert_eq!(monthly.used, parse_money("27.036381889").unwrap());
+        assert_eq!(
+            monthly.remaining(),
+            parse_money("42.963618111").unwrap(),
+            "the remaining balance is the provider's plan credits, not the USD summary"
         );
     }
 }
