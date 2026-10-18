@@ -108,7 +108,14 @@ pub fn render(view: &ConfigView) -> String {
         if view.config.providers.is_empty() {
             let _ = write!(body, "<div class=\"empty\">{}</div>", esc(s.no_providers));
         }
-        for (provider, cfg) in &view.config.providers {
+        let providers: Vec<_> = view.config.providers.iter().collect();
+        let multiple = providers.len() > 1;
+        let mut provider_tabs = String::new();
+        let mut provider_panels = String::new();
+        for (index, (provider, cfg)) in providers.into_iter().enumerate() {
+            let mut section = String::new();
+            {
+                let body = &mut section;
             subhead(body, &format!("providers.{provider}"));
             form::render_all(
                 body,
@@ -207,6 +214,32 @@ pub fn render(view: &ConfigView) -> String {
                 account_fields(body, provider, id, account, &cfg.currency, s);
             }
             body.push_str(&add_account_form(provider, s));
+            }
+            if multiple {
+                let id = format!("provider-{index}");
+                let _ = write!(
+                    provider_tabs,
+                    r##"<a class="provider-tab" href="#{id}" data-provider-tab="{id}" role="tab" aria-controls="{id}-panel">{name}</a>"##,
+                    name = esc(provider),
+                );
+                let _ = write!(
+                    provider_panels,
+                    r##"<section class="provider-panel" id="{id}-panel" data-provider-panel="{id}" data-provider-name="{name}" tabindex="-1">{section}</section>"##,
+                    name = esc(provider),
+                    section = section,
+                );
+            } else {
+                body.push_str(&section);
+            }
+        }
+        if multiple {
+            let _ = write!(
+                body,
+                r##"<div class="provider-sections" data-provider-sections><div class="provider-tabs" data-provider-tabs role="tablist" aria-label="{label}">{provider_tabs}</div><div class="provider-panels">{provider_panels}</div></div>"##,
+                label = esc(s.section_providers),
+                provider_tabs = provider_tabs,
+                provider_panels = provider_panels,
+            );
         }
     }));
 
@@ -1213,5 +1246,28 @@ key = "k"
         assert!(html.contains("deepseek/deepseek-v4.1-flash"));
         assert!(html.contains("0.875"));
         assert!(html.contains("add_model_weight"));
+    }
+
+    #[test]
+    fn multiple_providers_get_their_own_sub_tabs() {
+        let toml = r#"
+[providers.alpha]
+adapter = "none"
+base_url = "http://127.0.0.1:1/v1"
+[providers.alpha.accounts.a]
+key = "k"
+[providers.beta]
+adapter = "none"
+base_url = "http://127.0.0.1:2/v1"
+[providers.beta.accounts.b]
+key = "k"
+"#;
+        let config = Config::from_toml_str(toml).expect("config");
+        let html = render(&view(&config, "redacted"));
+        assert!(html.contains("data-provider-sections"));
+        assert_eq!(html.matches("data-provider-tab=").count(), 2);
+        assert_eq!(html.matches("data-provider-panel=").count(), 2);
+        assert!(html.contains(">alpha</a>"));
+        assert!(html.contains(">beta</a>"));
     }
 }

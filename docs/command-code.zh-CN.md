@@ -60,7 +60,7 @@ GOAT 示例：
 
 ## 在控制台配置
 
-进入 `Config → Providers & accounts`，选中 Command Code provider，表单会显示：
+进入 `Config → Providers & accounts`，用 provider 子标签选中 Command Code provider，表单会显示：
 
 - `plan monthly credits`；
 - 模型权重表，每行可编辑、可删除；

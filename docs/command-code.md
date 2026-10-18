@@ -69,8 +69,8 @@ records raw USD cost; reports remain comparable across providers.
 
 ## Configure in the console
 
-In `Config → Providers & accounts`, select the Command Code provider. The form
-shows:
+In `Config → Providers & accounts`, use the provider tab strip to select the
+Command Code provider. The form shows:
 
 - `plan monthly credits`;
 - a table of model weights, each editable and removable;

@@ -1551,6 +1551,68 @@ html[data-theme="dark"] .theme-light-label {
   }
 }
 
+/* --------------------------------------------------- provider sub-tabs */
+.provider-sections {
+  margin-top: 4px;
+}
+
+.provider-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 18px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.provider-tab {
+  padding: 9px 0 8px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.13em;
+  line-height: 1.3;
+  text-transform: uppercase;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color var(--ease), border-color var(--ease);
+}
+
+.provider-tab:hover {
+  color: var(--ink);
+}
+
+.provider-tab[aria-selected="true"] {
+  border-bottom-color: var(--ink);
+  color: var(--ink-strong);
+}
+
+.provider-panel {
+  min-width: 0;
+  scroll-margin-top: 84px;
+}
+
+[data-provider-tabs-ready] .provider-panel {
+  display: none;
+}
+
+[data-provider-tabs-ready] .provider-panel.is-active {
+  display: block;
+}
+
+@media (max-width: 760px) {
+  .provider-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
+  .provider-tab {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+}
+
 .config-actions {
   display: flex;
   align-items: center;

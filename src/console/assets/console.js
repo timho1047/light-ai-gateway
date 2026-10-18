@@ -500,6 +500,82 @@
     })(tabForms[tf]);
   }
 
+
+  /* ------------------------------------------------ provider sub-tabs */
+
+  // Providers & accounts can hold several independent providers. The outer
+  // configuration tabs stay one level; this second tab strip only reorders the
+  // provider panels already in the page, so no-JS still shows every provider.
+  var providerSections = document.querySelectorAll("[data-provider-sections]");
+  for (var ps = 0; ps < providerSections.length; ps++) {
+    (function (root) {
+      var tabs = Array.prototype.slice.call(root.querySelectorAll("[data-provider-tab]"));
+      var panels = Array.prototype.slice.call(root.querySelectorAll("[data-provider-panel]"));
+      if (tabs.length < 2) { return; }
+
+      function panelFor(key) {
+        for (var i = 0; i < panels.length; i++) {
+          if (panels[i].getAttribute("data-provider-panel") === key) { return panels[i]; }
+        }
+        return null;
+      }
+
+      function tabFor(key) {
+        for (var i = 0; i < tabs.length; i++) {
+          if (tabs[i].getAttribute("data-provider-tab") === key) { return tabs[i]; }
+        }
+        return null;
+      }
+
+      function activate(key, focusTab) {
+        if (!panelFor(key)) {
+          key = tabs.length ? tabs[0].getAttribute("data-provider-tab") : null;
+        }
+        if (!key) { return; }
+        for (var t = 0; t < tabs.length; t++) {
+          var selected = tabs[t].getAttribute("data-provider-tab") === key;
+          tabs[t].setAttribute("aria-selected", selected ? "true" : "false");
+          tabs[t].tabIndex = selected ? 0 : -1;
+        }
+        for (var p = 0; p < panels.length; p++) {
+          var active = panels[p].getAttribute("data-provider-panel") === key;
+          panels[p].classList.toggle("is-active", active);
+          panels[p].hidden = !active;
+        }
+        if (focusTab && tabFor(key)) { tabFor(key).focus(); }
+      }
+
+      root.setAttribute("data-provider-tabs-ready", "");
+      for (var p = 0; p < panels.length; p++) {
+        panels[p].setAttribute("role", "tabpanel");
+        panels[p].tabIndex = -1;
+      }
+      activate(tabs[0].getAttribute("data-provider-tab"), false);
+
+      for (var t = 0; t < tabs.length; t++) {
+        (function (tab) {
+          tab.addEventListener("click", function (event) {
+            event.preventDefault();
+            activate(tab.getAttribute("data-provider-tab"), false);
+          });
+        })(tabs[t]);
+      }
+
+      root.addEventListener("keydown", function (event) {
+        var index = tabs.indexOf(document.activeElement);
+        if (index < 0) { return; }
+        var next = index;
+        if (event.key === "ArrowRight" || event.key === "ArrowDown") { next = (index + 1) % tabs.length; }
+        else if (event.key === "ArrowLeft" || event.key === "ArrowUp") { next = (index - 1 + tabs.length) % tabs.length; }
+        else if (event.key === "Home") { next = 0; }
+        else if (event.key === "End") { next = tabs.length - 1; }
+        else { return; }
+        event.preventDefault();
+        activate(tabs[next].getAttribute("data-provider-tab"), true);
+      });
+    })(providerSections[ps]);
+  }
+
   /* -------------------------------------------- configuration drafts */
 
   // The configuration form posts the changed leaves, never the whole file:
