@@ -9,8 +9,48 @@ in [usage-endpoint.md](usage-endpoint.md).
 
     GET  /                        the operator console (loopback only)
     POST /v1/chat/completions     the proxy: retries, account switching, the usage ledger
+    POST /v1/responses            the same proxy for OpenAI Responses clients
     GET  /v1/models               the models this gateway will serve, described by the provider
     GET  /v1/usage                how much of the pool's allowance is gone, and when it comes back
+
+## Responses API
+
+`POST /v1/responses` is the same proxy for clients that speak the OpenAI
+Responses API. The body goes upstream unchanged and the provider's own response
+is relayed byte for byte, so event names, ids and ordering are the provider's,
+not ours. lgw reads five fields and nothing else:
+
+| Field | What it decides |
+|---|---|
+| `model` | the route, exactly as on `/v1/chat/completions` |
+| `input` | the gate's prompt estimate |
+| `max_output_tokens` | the gate's completion estimate |
+| `stream` | the upstream `Accept` header |
+| `previous_response_id` | which account holds the conversation |
+
+Everything else -- `tools`, `text.format`, `store`, `instructions`, `include` --
+is the provider's business.
+
+A stored response only resolves on the account that created it, so settlement
+binds the new response id to the serving account and the next turn's
+`previous_response_id` lands there. If that account has been parked, or the
+binding was evicted from the sticky map, the request rebinds to another account
+and the provider answers "response not found", which reaches the client as a 400.
+Resend the full input in that case.
+
+`background: true` answers 400 `unsupported_parameter`: there is no `GET` or
+`DELETE /v1/responses/{id}` here, so a polled response could never be retrieved.
+
+A provider that serves only chat completions answers 404 or 405, and the client
+gets 400 `unsupported_endpoint` naming the provider, with no retry. `/v1/models`
+still tells you which models a provider publishes for the endpoint: its
+`supported_endpoints` field is passed through unchanged.
+
+The ledger is the one `/v1/chat/completions` already writes: one row per request,
+`input_tokens` and `output_tokens` in the in/out columns, cached and reasoning
+tokens read from `input_tokens_details` and `output_tokens_details`, and TTFT
+stamped at the first delta. `lgw tail`, `lgw usage`, the console and `/v1/usage`
+need no special case.
 
 ## Authentication
 

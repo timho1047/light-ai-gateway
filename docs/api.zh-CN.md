@@ -8,8 +8,39 @@
 
     GET  /                        运维控制台（只绑 loopback）
     POST /v1/chat/completions     代理：重试、换号、记账
+    POST /v1/responses            同样一条代理，给用 OpenAI Responses 的客户端
     GET  /v1/models               本网关会服务的模型，由 provider 描述
     GET  /v1/usage                池子的额度用掉了多少、什么时候回来
+
+## Responses API
+
+`POST /v1/responses` 是同一条代理，给说 OpenAI Responses 的客户端用。请求体原样发给上游，
+上游的响应逐字节转发，所以事件名、id、顺序都是 provider 的，不是我们编的。lgw 只读五个字段：
+
+| 字段 | 决定什么 |
+|---|---|
+| `model` | 路由，和 `/v1/chat/completions` 完全一样 |
+| `input` | 门禁的 prompt 估算 |
+| `max_output_tokens` | 门禁的补全估算 |
+| `stream` | 发给上游的 `Accept` |
+| `previous_response_id` | 这段会话存在哪个账号上 |
+
+其余字段 -- `tools`、`text.format`、`store`、`instructions`、`include` -- 都是 provider 的事。
+
+已存的 response 只在创建它的账号上解得开，所以结算时会把新的 response id 绑到本次服务的账号，
+下一轮带 `previous_response_id` 就落回这里。如果那个账号被 park 了，或者绑定被粘性表挤掉了，
+请求会改绑别的账号，上游回「response not found」，客户端拿到 400。这种情况重发完整输入。
+
+`background: true` 返回 400 `unsupported_parameter`：这里没有 `GET` 或 `DELETE
+/v1/responses/{id}`，轮询出来的 response 也取不回来。
+
+只提供 chat completions 的 provider 会回 404 或 405，客户端拿到 400
+`unsupported_endpoint`，消息里点名是哪家，不会重试。`/v1/models` 仍然能告诉你某个 provider
+给这个端点发布了哪些模型：它的 `supported_endpoints` 字段原样透传。
+
+账本还是 `/v1/chat/completions` 那一本：一个请求一行，`input_tokens`、`output_tokens` 进
+in/out 两列，缓存和推理 token 读 `input_tokens_details`、`output_tokens_details`，TTFT 打
+在第一个 delta 上。`lgw tail`、`lgw usage`、控制台和 `/v1/usage` 都不用特判。
 
 ## 认证
 
