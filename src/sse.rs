@@ -1,6 +1,7 @@
-//! Server-sent-events metering.
+//! Response metering for the OpenAI surfaces.
 //!
-//! Two details from provider documentation drive this module:
+//! The chat-completions dialect has two details from provider documentation
+//! that drive it:
 //!   1. Without stream_options.include_usage the upstream sends NO usage frame
 //!      at all and self-metering records zero forever. The gateway must inject
 //!      the flag when the client omitted it.
@@ -8,11 +9,29 @@
 //!      own event with an EMPTY choices array. A parser that reads
 //!      choices[0] unconditionally will fail exactly there.
 //!
+//! The responses dialect reports the same quantities under different names
+//! (input_tokens_details, output_tokens_details), nests usage inside its
+//! terminal event, ends on a response.* event instead of [DONE], and carries
+//! content deltas as bare strings. Both dialects are metered here because the
+//! relay loop forwards either surface's bytes unchanged.
+//!
 //! Everything here treats the upstream payload as untrusted: unknown shapes are
 //! ignored, absent fields are never coerced to zero, and no input can panic.
 
 use crate::domain::TokenUsage;
 use serde_json::Value;
+
+/// Which OpenAI surface a response body speaks.
+///
+/// The two surfaces share quantities but not field names, nesting, or terminal
+/// markers. Metering one with the other's rules records a completed Responses
+/// stream as truncated and every token in it as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeterDialect {
+    #[default]
+    Chat,
+    Responses,
+}
 
 /// One observation from a single SSE line.
 #[derive(Debug, Clone, Default)]
@@ -57,17 +76,33 @@ impl SseResult {
 }
 
 /// Incremental SSE meter. Feed it raw lines exactly as received.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseMeter {
+    dialect: MeterDialect,
     inner: SseResult,
     /// Total visible content characters, used for a conservative local
     /// completion-token estimate when the upstream never reports usage.
     content_chars: u64,
 }
 
+impl Default for SseMeter {
+    fn default() -> Self {
+        SseMeter::with_dialect(MeterDialect::Chat)
+    }
+}
+
 impl SseMeter {
     pub fn new() -> Self {
         SseMeter::default()
+    }
+
+    /// A meter that reads the given surface's frames.
+    pub fn with_dialect(dialect: MeterDialect) -> Self {
+        SseMeter {
+            dialect,
+            inner: SseResult::default(),
+            content_chars: 0,
+        }
     }
 
     /// Feed one line (without the trailing newline).
@@ -89,8 +124,13 @@ impl SseMeter {
             return obs;
         }
         if payload == "[DONE]" {
-            self.inner.saw_done = true;
-            obs.done = true;
+            // The Responses API has no [DONE] sentinel. Counting a stray one
+            // would mark a stream that never reached its terminal event as a
+            // complete answer.
+            if self.dialect == MeterDialect::Chat {
+                self.inner.saw_done = true;
+                obs.done = true;
+            }
             return obs;
         }
         let Ok(value) = serde_json::from_str::<Value>(payload) else {
@@ -100,7 +140,7 @@ impl SseMeter {
         // An error delivered inside the stream, after a 200. Recorded so the
         // request is not counted as a success, while the bytes are still relayed
         // to the client unchanged.
-        if let Some(err) = stream_error(&value) {
+        if let Some(err) = stream_error(&value, self.dialect) {
             if self.inner.error.is_none() {
                 self.inner.error = Some(err);
             }
@@ -109,19 +149,19 @@ impl SseMeter {
 
         // Usage may arrive on any frame. The final OpenAI usage frame carries an
         // empty choices array, so nothing here indexes choices[0].
-        if let Some(usage) = usage_from_json(&value) {
+        if let Some(usage) = usage_from_json(&value, self.dialect) {
             self.merge_usage(&usage);
             obs.usage = Some(usage);
         }
 
         let is_first_content = self.inner.content_chunks == 0;
-        if let Some(len) = content_len(&value) {
+        if let Some(len) = content_len(&value, self.dialect) {
             self.inner.content_chunks += 1;
             self.content_chars = self.content_chars.saturating_add(len);
             obs.first_content = is_first_content;
         }
 
-        if stream_finished(&value) {
+        if stream_finished(&value, self.dialect) {
             self.inner.saw_done = true;
             obs.done = true;
         }
@@ -193,9 +233,14 @@ impl Default for StreamMeter {
 impl StreamMeter {
     /// Meter a server-sent-event stream.
     pub fn sse() -> Self {
+        StreamMeter::sse_with(MeterDialect::Chat)
+    }
+
+    /// Meter a server-sent-event stream in the given dialect.
+    pub fn sse_with(dialect: MeterDialect) -> Self {
         StreamMeter {
             mode: MeterMode::Sse,
-            sse: SseMeter::new(),
+            sse: SseMeter::with_dialect(dialect),
             line_buf: Vec::new(),
             json_buf: Vec::new(),
             json_truncated: false,
@@ -205,9 +250,14 @@ impl StreamMeter {
 
     /// Meter a single JSON body.
     pub fn json() -> Self {
+        StreamMeter::json_with(MeterDialect::Chat)
+    }
+
+    /// Meter a single JSON body in the given dialect.
+    pub fn json_with(dialect: MeterDialect) -> Self {
         StreamMeter {
             mode: MeterMode::Json,
-            ..StreamMeter::sse()
+            ..StreamMeter::sse_with(dialect)
         }
     }
 
@@ -256,12 +306,12 @@ impl StreamMeter {
                     if !self.json_truncated
                         && let Ok(value) = serde_json::from_slice::<Value>(&self.json_buf)
                     {
-                        if let Some(usage) = usage_from_json(&value) {
+                        if let Some(usage) = usage_from_json(&value, self.sse.dialect) {
                             self.sse.merge_usage(&usage);
                         }
                         // Keep the content-length hint for the local
                         // estimate when no usage frame was present.
-                        if let Some(len) = content_len(&value) {
+                        if let Some(len) = content_len(&value, self.sse.dialect) {
                             self.sse.inner.content_chunks += 1;
                             self.sse.content_chars = self.sse.content_chars.saturating_add(len);
                         }
@@ -318,8 +368,27 @@ impl StreamMeter {
 /// Returns a short, machine-readable description. The human message is
 /// deliberately not kept: providers reword it freely and it is not ours to
 /// interpret.
-fn stream_error(value: &Value) -> Option<String> {
-    let err = value.get("error")?;
+fn stream_error(value: &Value, dialect: MeterDialect) -> Option<String> {
+    if dialect == MeterDialect::Responses {
+        return match value.get("type").and_then(Value::as_str) {
+            // The failure is final for the response, even when the provider
+            // left the nested error object out.
+            Some("response.failed") => Some(
+                value
+                    .get("response")
+                    .and_then(|r| r.get("error"))
+                    .and_then(error_label)
+                    .unwrap_or_else(|| "response_failed".to_string()),
+            ),
+            // The bare error event carries its code at the top level.
+            Some("error") => Some(error_label(value).unwrap_or_else(|| "error".to_string())),
+            _ => value.get("error").and_then(error_label),
+        };
+    }
+    value.get("error").and_then(error_label)
+}
+
+fn error_label(err: &Value) -> Option<String> {
     let ty = err.get("type").and_then(Value::as_str);
     let code = err.get("code").and_then(Value::as_str);
     let label = code.or(ty).unwrap_or("error");
@@ -359,9 +428,10 @@ pub fn inject_include_usage(body: &mut serde_json::Value) -> bool {
     }
 }
 
-/// Extract usage from an OpenAI-shaped or Anthropic-shaped JSON value.
+/// Extract usage from an OpenAI, Responses or Anthropic-shaped JSON value.
 ///
-/// Accepts the usage object at "usage" (OpenAI chunks and responses) or at
+/// Accepts the usage object at "usage" (OpenAI chunks and non-streaming
+/// Responses bodies), at "response.usage" (Responses terminal events), or at
 /// "message.usage" (the Anthropic message_start event). Returns None when no
 /// recognised token field is present, so an unrelated object can never be
 /// reported as a real zero-token measurement.
@@ -381,9 +451,18 @@ pub fn inject_include_usage(body: &mut serde_json::Value) -> bool {
 /// the whole local-ledger scheme fail. A genuinely
 /// tiny request still carries at least one non-zero counter, so only the
 /// all-zero frame is demoted.
-pub fn usage_from_json(v: &Value) -> Option<TokenUsage> {
-    let u = v
-        .get("usage")
+pub fn usage_from_json(v: &Value, dialect: MeterDialect) -> Option<TokenUsage> {
+    // The Responses terminal events wrap the response object, and its usage is
+    // the only reading they carry. The non-streaming body keeps usage at the
+    // top level, the same place the chat dialect puts it.
+    let usage_holder = match dialect {
+        MeterDialect::Chat => v.get("usage"),
+        MeterDialect::Responses => v
+            .get("response")
+            .and_then(|r| r.get("usage"))
+            .or_else(|| v.get("usage")),
+    };
+    let u = usage_holder
         .filter(|x| x.is_object())
         .or_else(|| v.get("message").and_then(|m| m.get("usage")))
         .filter(|x| x.is_object())?;
@@ -419,11 +498,19 @@ pub fn usage_from_json(v: &Value) -> Option<TokenUsage> {
         any = true;
     }
 
-    if let Some(n) = u
+    let cached = u
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
         .and_then(Value::as_u64)
-    {
+        .or_else(|| match dialect {
+            // The Responses API nests the same count under input_tokens_details.
+            MeterDialect::Responses => u
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64),
+            MeterDialect::Chat => None,
+        });
+    if let Some(n) = cached {
         usage.cached_tokens = n;
         any = true;
     } else if let Some(n) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
@@ -438,12 +525,20 @@ pub fn usage_from_json(v: &Value) -> Option<TokenUsage> {
 
     // Reasoning is nested under completion_tokens_details by OpenAI and
     // DeepSeek, and reported flat by some OpenAI-compatible providers.
-    if let Some(n) = u
+    let reasoning = u
         .get("completion_tokens_details")
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64)
-        .or_else(|| u.get("reasoning_tokens").and_then(Value::as_u64))
-    {
+        .or_else(|| match dialect {
+            // The Responses API names it output_tokens_details.
+            MeterDialect::Responses => u
+                .get("output_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_u64),
+            MeterDialect::Chat => None,
+        })
+        .or_else(|| u.get("reasoning_tokens").and_then(Value::as_u64));
+    if let Some(n) = reasoning {
         usage.reasoning_tokens = n;
         any = true;
     }
@@ -472,7 +567,17 @@ pub fn usage_from_json(v: &Value) -> Option<TokenUsage> {
 /// NULL TTFT and, when the upstream sent no usage frame, a completion estimate
 /// of content_chars / 4 = 0. That is the under-estimating direction: the hard
 /// gate then prices a tool payload of several hundred tokens as free.
-fn content_len(v: &Value) -> Option<u64> {
+fn content_len(v: &Value, dialect: MeterDialect) -> Option<u64> {
+    // Responses content deltas are bare strings: response.output_text.delta,
+    // response.function_call_arguments.delta and
+    // response.reasoning_summary_text.delta all put the payload in
+    // "delta": "...". Without this every Responses stream had no first
+    // content frame, so TTFT was NULL and the fallback estimate was zero.
+    if dialect == MeterDialect::Responses
+        && let Some(t) = v.get("delta").and_then(Value::as_str)
+    {
+        return non_empty_len(t);
+    }
     // Anthropic: content_block_delta / content_block_start, and the tool-use
     // arguments that arrive as input_json_delta fragments.
     if let Some(t) = v
@@ -583,7 +688,15 @@ fn non_empty_len(s: &str) -> Option<u64> {
 }
 
 /// True when the frame signals the end of generation.
-fn stream_finished(v: &Value) -> bool {
+fn stream_finished(v: &Value, dialect: MeterDialect) -> bool {
+    if dialect == MeterDialect::Responses {
+        // response.failed ends the stream too: nothing follows a failure, and
+        // the ledger has to see that it was terminal.
+        return matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("response.completed" | "response.incomplete" | "response.failed")
+        );
+    }
     if v.get("type").and_then(Value::as_str) == Some("message_stop") {
         return true;
     }
@@ -967,6 +1080,135 @@ mod tests {
         assert_eq!(r.content_chunks, 1);
         assert!(r.saw_done);
         assert_eq!(meter.content_chars(), 5);
+    }
+
+    /// The Responses terminal event nests usage inside the response object and
+    /// names the counters input_tokens / output_tokens.
+    #[test]
+    fn responses_completed_event_measures_usage() {
+        let mut m = SseMeter::with_dialect(MeterDialect::Responses);
+        let obs = m.feed_line(
+            r#"data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":25,"output_tokens":15,"total_tokens":40,"input_tokens_details":{"cached_tokens":10},"output_tokens_details":{"reasoning_tokens":4}}}}"#,
+        );
+        let usage = obs
+            .usage
+            .expect("the terminal event carries the reading");
+        assert_eq!(usage.prompt_tokens, 25);
+        assert_eq!(usage.completion_tokens, 15);
+        assert_eq!(usage.cached_tokens, 10);
+        assert_eq!(usage.reasoning_tokens, 4);
+        assert!(usage.measured);
+        assert!(obs.done, "response.completed is terminal");
+        assert!(!obs.first_content, "a terminal event carries no content");
+
+        let r = m.finish();
+        assert!(r.saw_done());
+        assert_eq!(r.usage.prompt_tokens, 25);
+    }
+
+    /// The Responses API has no [DONE] sentinel. Only its own terminal events
+    /// end the stream, so a stream that stops before one was cut short.
+    #[test]
+    fn responses_terminal_events_are_the_only_completion_signal() {
+        let mut cut = SseMeter::with_dialect(MeterDialect::Responses);
+        cut.feed_line(
+            r#"data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#,
+        );
+        cut.feed_line(r#"data: {"type":"response.output_text.delta","delta":"Hello"}"#);
+        cut.feed_line("data: [DONE]");
+        assert!(
+            !cut.finish().saw_done(),
+            "[DONE] is not a Responses terminator, so this stream was cut"
+        );
+
+        let mut completed = SseMeter::with_dialect(MeterDialect::Responses);
+        completed.feed_line(
+            r#"data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}"#,
+        );
+        assert!(completed.finish().saw_done());
+
+        let mut incomplete = SseMeter::with_dialect(MeterDialect::Responses);
+        let obs = incomplete.feed_line(
+            r#"data: {"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete"}}"#,
+        );
+        assert!(obs.done, "response.incomplete ends the stream");
+        assert!(incomplete.finish().saw_done());
+    }
+
+    #[test]
+    fn responses_failed_event_is_terminal_and_an_error() {
+        let mut m = SseMeter::with_dialect(MeterDialect::Responses);
+        let obs = m.feed_line(
+            r#"data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"boom"}}}"#,
+        );
+        assert!(obs.done, "a failure ends the stream");
+        assert!(obs.error, "a failed response is not a success");
+        let r = m.finish();
+        assert_eq!(r.error.as_deref(), Some("server_error"));
+        assert!(r.saw_done());
+
+        // The event is a failure even when the provider omits the error object.
+        let mut bare = SseMeter::with_dialect(MeterDialect::Responses);
+        assert!(
+            bare.feed_line(r#"data: {"type":"response.failed","response":{"id":"resp_1"}}"#)
+                .error
+        );
+    }
+
+    /// Responses content deltas are bare strings. Reading only delta.text, as
+    /// the chat dialect does, left every Responses stream with no first content
+    /// frame: TTFT was never stamped and the fallback estimate was zero.
+    #[test]
+    fn responses_text_deltas_start_ttft_and_count_characters() {
+        let mut m = SseMeter::with_dialect(MeterDialect::Responses);
+        let first = m.feed_line(r#"data: {"type":"response.output_text.delta","delta":"Hello"}"#);
+        assert!(first.first_content, "the first text delta defines TTFT");
+        m.feed_line(
+            r#"data: {"type":"response.function_call_arguments.delta","delta":"{\"city\":\"Paris\"}"}"#,
+        );
+        m.feed_line(r#"data: {"type":"response.reasoning_summary_text.delta","delta":"think"}"#);
+        // 5 + 16 + 5 visible characters.
+        assert_eq!(m.content_chars(), 26);
+        assert_eq!(m.finish().content_chunks, 3);
+    }
+
+    #[test]
+    fn responses_json_body_measures_usage_and_cached_tokens() {
+        let mut meter = StreamMeter::json_with(MeterDialect::Responses);
+        meter.push(
+            br#"{"id":"resp_1","object":"response","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Hello"}]}],"usage":{"input_tokens":25,"output_tokens":15,"input_tokens_details":{"cached_tokens":10},"output_tokens_details":{"reasoning_tokens":4}}}"#,
+        );
+        let r = meter.finish();
+        assert_eq!(r.usage.prompt_tokens, 25);
+        assert_eq!(r.usage.completion_tokens, 15);
+        assert_eq!(r.usage.cached_tokens, 10);
+        assert_eq!(r.usage.reasoning_tokens, 4);
+        assert!(r.usage.measured);
+        assert!(r.saw_done(), "a complete JSON body is a complete response");
+    }
+
+    /// The default dialect stays chat completions: its own usage field names
+    /// and its [DONE] sentinel must keep metering exactly as before.
+    #[test]
+    fn the_chat_dialect_still_meters_a_chat_stream() {
+        let mut m = SseMeter::new();
+        m.feed_line(
+            r#"data: {"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#,
+        );
+        let usage = m
+            .feed_line(
+                r#"data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4}}}"#,
+            )
+            .usage
+            .expect("the chat usage frame must be parsed");
+        assert_eq!(usage.prompt_tokens, 11);
+        assert_eq!(usage.cached_tokens, 4);
+        assert!(m.feed_line("data: [DONE]").done);
+
+        let r = m.finish();
+        assert!(r.saw_done());
+        assert!(r.usage.measured);
+        assert_eq!(r.content_chunks, 1);
     }
 
     #[test]
