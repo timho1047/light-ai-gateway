@@ -617,6 +617,15 @@ fn content_len(v: &Value, dialect: MeterDialect) -> Option<u64> {
     {
         return non_empty_len(t);
     }
+    // A non-streaming Responses body carries the whole answer in `output`, with
+    // no choices and no delta frames. Reading only deltas left it at zero
+    // characters, so a body without usage settled completion at 0 and the gate
+    // priced the answer as free.
+    if dialect == MeterDialect::Responses
+        && let Some(n) = responses_output_len(v)
+    {
+        return Some(n);
+    }
     // Anthropic: content_block_delta / content_block_start, and the tool-use
     // arguments that arrive as input_json_delta fragments.
     if let Some(t) = v
@@ -682,6 +691,31 @@ fn content_len(v: &Value, dialect: MeterDialect) -> Option<u64> {
 /// Content characters in the tool_calls array of a delta or a message.
 fn tool_calls_len_of(container: Option<&Value>) -> Option<u64> {
     tool_calls_len(container?.get("tool_calls")?)
+}
+
+/// Visible characters in the `output` array of a non-streaming Responses body.
+///
+/// The answer is spread over typed items: a message's `content[].text`, a
+/// reasoning item's `summary[].text`, and a function call's `arguments`.
+fn responses_output_len(v: &Value) -> Option<u64> {
+    let items = v.get("output")?.as_array()?;
+    let mut chars = 0u64;
+    for item in items {
+        for key in ["content", "summary"] {
+            let Some(parts) = item.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    chars = chars.saturating_add(text.chars().count() as u64);
+                }
+            }
+        }
+        if let Some(args) = item.get("arguments").and_then(Value::as_str) {
+            chars = chars.saturating_add(args.chars().count() as u64);
+        }
+    }
+    (chars > 0).then_some(chars)
 }
 
 /// Content characters in a tool_calls array.
@@ -1227,6 +1261,58 @@ mod tests {
             r.response_id.as_deref(),
             Some("resp_1"),
             "a non-streaming body names its Response at the top level"
+        );
+    }
+
+    /// A non-streaming Responses body carries its whole answer in `output`.
+    /// The chat-shaped reader only knew choices and delta frames, so a body
+    /// without usage recorded zero visible characters and settlement priced the
+    /// completion as free.
+    #[test]
+    fn a_usage_less_responses_json_body_counts_its_output_text() {
+        let answer = "x".repeat(400);
+        let body = json!({
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": answer}]
+            }]
+        });
+        let mut meter = StreamMeter::json_with(MeterDialect::Responses);
+        meter.push(body.to_string().as_bytes());
+        let r = meter.finish();
+        assert!(
+            !r.usage.measured,
+            "a body with no usage is priced from what was seen"
+        );
+        assert_eq!(meter.content_chars(), 400);
+        assert_eq!(
+            meter.content_chars() / 4,
+            100,
+            "settlement's local fallback divides visible characters by four"
+        );
+
+        // Reasoning summaries and function-call arguments are generated output
+        // too, and neither sits under content[].text.
+        let mut typed = StreamMeter::json_with(MeterDialect::Responses);
+        typed.push(
+            json!({
+                "output": [
+                    {"type": "function_call", "arguments": "{\"city\":\"Paris\"}"},
+                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "think"}]}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        typed.finish();
+        assert_eq!(
+            typed.content_chars(),
+            21,
+            "16 arguments characters plus 5 summary characters"
         );
     }
 
