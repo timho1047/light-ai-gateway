@@ -28,8 +28,9 @@
 其余字段 -- `tools`、`text.format`、`store`、`instructions`、`include` -- 都是 provider 的事。
 
 已存的 response 只在创建它的账号上解得开，所以结算时会把新的 response id 绑到本次服务的账号，
-下一轮带 `previous_response_id` 就落回这里。如果那个账号被 park 了，或者绑定被粘性表挤掉了，
-请求会改绑别的账号，上游回「response not found」，客户端拿到 400。这种情况重发完整输入。
+下一轮带 `previous_response_id` 就落回这里。那个账号被 park 或停用时，下一轮会计划到别的账号，
+上游回「response not found」，而绑定仍然留在真正持有会话的账号上，等它回来。绑定被粘性表挤掉时
+表现相同。失败的那一轮重发完整输入。
 
 `previous_response_id` 非空时，在这个端点上优先于 `x-session-id`、`x-session-key`、
 `x-conversation-id` 和请求体里的 `user` 字段，因为这个 id 指向保存会话的账号。

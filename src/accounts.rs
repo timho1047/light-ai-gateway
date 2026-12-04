@@ -1578,7 +1578,10 @@ impl Pool {
         })
     }
 
-    /// Replace the sticky binding for a session, used when a switch happens.
+    /// Bind a session to the account a stored response was created on.
+    ///
+    /// Settlement writes the id here, so the next turn's previous_response_id
+    /// finds the account that holds the conversation.
     ///
     /// Goes through the same binding path as selection so the eviction order
     /// stays in step and the cap covers every writer: a stored response id is as

@@ -33,10 +33,11 @@ is the provider's business.
 
 A stored response only resolves on the account that created it, so settlement
 binds the new response id to the serving account and the next turn's
-`previous_response_id` lands there. If that account has been parked, or the
-binding was evicted from the sticky map, the request rebinds to another account
-and the provider answers "response not found", which reaches the client as a 400.
-Resend the full input in that case.
+`previous_response_id` lands there. If that account is parked or disabled, the
+next turn is planned on another account, which answers "response not found", and
+the binding stays with the account that holds the conversation for when it comes
+back. A binding evicted from the sticky map behaves the same way. Resend the full
+input for the turn that failed.
 
 A non-empty `previous_response_id` outranks `x-session-id`, `x-session-key`,
 `x-conversation-id` and the body's `user` field on this surface, because the id
