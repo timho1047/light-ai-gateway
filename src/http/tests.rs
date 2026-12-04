@@ -35,6 +35,12 @@ enum MockMode {
     /// calls stream normally, so one mock can hold the first request and serve
     /// the next.
     HoldStream,
+    /// A Responses-API SSE body ending in response.completed.
+    ResponsesStream,
+    /// A non-streaming Responses-API JSON body.
+    ResponsesJson,
+    /// A provider that serves only /chat/completions: /responses is a 404.
+    ResponsesUnsupported,
 }
 
 /// What a provider answers `GET /models` with. The default is the one model
@@ -176,6 +182,101 @@ fn mock_sse() -> String {
     sse
 }
 
+/// The Responses SSE body a successful streaming response carries. The event
+/// names are part of the bytes the passthrough must preserve.
+fn mock_responses_sse() -> String {
+    let mut sse = String::new();
+    for (event, chunk) in [
+        (
+            "response.created",
+            json!({"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress"},"sequence_number":0}),
+        ),
+        (
+            "response.output_text.delta",
+            json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hello","sequence_number":1}),
+        ),
+        (
+            "response.completed",
+            json!({"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":1}}},"sequence_number":2}),
+        ),
+    ] {
+        sse.push_str("event: ");
+        sse.push_str(event);
+        sse.push_str("\ndata: ");
+        sse.push_str(&chunk.to_string());
+        sse.push_str("\n\n");
+    }
+    sse
+}
+
+/// The non-streaming Responses body, with usage at the top level.
+fn mock_responses_json() -> String {
+    json!({
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "model": "mock/model",
+        "output": [{
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Hello", "annotations": []}]
+        }],
+        "usage": {
+            "input_tokens": 12,
+            "output_tokens": 3,
+            "total_tokens": 15,
+            "input_tokens_details": {"cached_tokens": 4},
+            "output_tokens_details": {"reasoning_tokens": 1}
+        }
+    })
+    .to_string()
+}
+
+async fn mock_responses(
+    State(m): State<Arc<MockUpstream>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    m.bearers.lock().unwrap().push(bearer);
+    m.bodies
+        .lock()
+        .unwrap()
+        .push(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+    m.calls.fetch_add(1, Ordering::SeqCst);
+
+    if m.mode == MockMode::ResponsesUnsupported {
+        let mut response = Response::new(Body::from(
+            r#"{"error":{"message":"unknown endpoint","type":"invalid_request_error","code":"not_found"}}"#,
+        ));
+        *response.status_mut() = StatusCode::NOT_FOUND;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        return response;
+    }
+
+    if m.mode == MockMode::ResponsesJson {
+        let mut response = Response::new(Body::from(mock_responses_json()));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        return response;
+    }
+
+    let mut response = Response::new(Body::from(mock_responses_sse()));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+    response
+}
+
 async fn spawn_mock(mode: MockMode) -> (String, Arc<MockUpstream>) {
     spawn_mock_with_catalog(mode, MOCK_CATALOG).await
 }
@@ -220,6 +321,7 @@ async fn spawn_held_mock() -> (
 async fn spawn_mock_state(state: Arc<MockUpstream>) -> (String, Arc<MockUpstream>) {
     let app = Router::new()
         .route("/chat/completions", post(mock_chat))
+        .route("/responses", post(mock_responses))
         .route("/models", get(mock_models))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -823,6 +925,14 @@ fn chat_body(stream: bool) -> Value {
     })
 }
 
+fn responses_body(stream: bool) -> Value {
+    json!({
+        "model": "mock/model",
+        "stream": stream,
+        "input": "hi",
+    })
+}
+
 // ------------------------------------------------------------ tests
 
 #[tokio::test]
@@ -1239,6 +1349,113 @@ async fn non_streaming_response_usage_is_recorded() {
     assert_eq!(successes[0].usage.completion_tokens, 3);
     assert!(successes[0].usage.measured);
     assert_eq!(successes[0].plan.account_id, "a1");
+}
+
+#[tokio::test]
+async fn responses_stream_is_relayed_byte_for_byte_and_metered() {
+    let (upstream_url, mock) = spawn_mock(MockMode::ResponsesStream).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        text,
+        mock_responses_sse(),
+        "the passthrough must relay the upstream bytes unchanged"
+    );
+
+    wait_for_successes(&fake, 1).await;
+    let successes = fake.successes.lock().unwrap();
+    assert_eq!(successes.len(), 1);
+    let success = &successes[0];
+    assert_eq!(success.record.status, RequestStatus::Ok);
+    assert_eq!(success.usage.prompt_tokens, 12);
+    assert_eq!(success.usage.completion_tokens, 3);
+    assert_eq!(success.usage.cached_tokens, 4);
+    assert_eq!(success.usage.reasoning_tokens, 1);
+    assert!(
+        success.usage.measured,
+        "the terminal event carries the reading"
+    );
+    assert!(
+        success.attempt.ttft_ms.is_some(),
+        "a text delta defines TTFT"
+    );
+    drop(successes);
+
+    let bodies = mock.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].get("stream_options").is_none(),
+        "the Responses API has no stream_options field"
+    );
+}
+
+#[tokio::test]
+async fn responses_non_streaming_json_is_relayed_and_metered() {
+    let (upstream_url, _mock) = spawn_mock(MockMode::ResponsesJson).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert_eq!(text, mock_responses_json());
+
+    wait_for_successes(&fake, 1).await;
+    let successes = fake.successes.lock().unwrap();
+    assert_eq!(successes[0].record.status, RequestStatus::Ok);
+    assert_eq!(successes[0].usage.prompt_tokens, 12);
+    assert_eq!(successes[0].usage.completion_tokens, 3);
+    assert_eq!(successes[0].usage.cached_tokens, 4);
+    assert!(successes[0].usage.measured);
+}
+
+#[tokio::test]
+async fn a_provider_without_a_responses_endpoint_is_reported_unsupported() {
+    let (upstream_url, mock) = spawn_mock(MockMode::ResponsesUnsupported).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "unsupported_endpoint");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("mock"),
+        "the message must name the provider: {message}"
+    );
+    assert!(
+        message.contains("/v1/chat/completions"),
+        "the message must point at the endpoint that works: {message}"
+    );
+
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        1,
+        "an unsupported endpoint must not be attempted twice"
+    );
+    let failures = fake.failures.lock().unwrap();
+    assert_eq!(failures.len(), 1, "the rejected attempt stays in the ledger");
 }
 
 #[tokio::test]

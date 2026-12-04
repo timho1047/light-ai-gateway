@@ -882,6 +882,7 @@ where
 
     let api = Router::new()
         .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/v1/responses", post(chat::responses))
         .route("/v1/models", get(models::list_models))
         .route("/v1/usage", get(usage::usage))
         .layer(middleware::from_fn_with_state(

@@ -1,4 +1,9 @@
-//! The OpenAI-compatible chat-completions endpoint and the retry loop.
+//! The OpenAI-compatible completion endpoints and the retry loop.
+//!
+//! `/v1/chat/completions` and `/v1/responses` share this path: the same
+//! routing, retries, limits and ledger, with a different upstream suffix and
+//! meter dialect per surface. The Responses body is forwarded unchanged,
+//! notably without the stream_options flag the chat surface needs.
 //!
 //! Hard rules:
 //!   - An account switch may only happen BEFORE the first byte is written to
@@ -26,7 +31,7 @@ use crate::accounts::{AttemptPlan, PlanError, Reservation};
 use crate::domain::{AttemptRecord, GateClass, RequestRecord, RequestStatus, TokenUsage, now};
 use crate::error::{ErrorSignals, UpstreamErrorClass, parse_error_body, parse_retry_after};
 use crate::runtime::Runtime;
-use crate::sse::{MeterMode, StreamMeter, inject_include_usage};
+use crate::sse::{MeterDialect, MeterMode, StreamMeter, inject_include_usage};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -43,6 +48,30 @@ use time::OffsetDateTime;
 /// Longest backoff the retry loop will sleep. A quota window is handled by
 /// rotating accounts, not by stalling the client for an hour.
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Which OpenAI-compatible endpoint a request arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    ChatCompletions,
+    Responses,
+}
+
+impl Surface {
+    /// The path appended to the provider's base URL.
+    fn upstream_path(self) -> &'static str {
+        match self {
+            Surface::ChatCompletions => "/chat/completions",
+            Surface::Responses => "/responses",
+        }
+    }
+
+    fn dialect(self) -> MeterDialect {
+        match self {
+            Surface::ChatCompletions => MeterDialect::Chat,
+            Surface::Responses => MeterDialect::Responses,
+        }
+    }
+}
 
 /// How long to wait before the next attempt.
 ///
@@ -69,6 +98,23 @@ pub(super) async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
+) -> Response {
+    proxy(state, headers, body, Surface::ChatCompletions).await
+}
+
+pub(super) async fn responses(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(state, headers, body, Surface::Responses).await
+}
+
+async fn proxy(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+    surface: Surface,
 ) -> Response {
     // One snapshot for the whole request: routing, retries, timeouts and the
     // price it settles at all come from the configuration that admitted it.
@@ -129,10 +175,13 @@ pub(super) async fn chat_completions(
         &value,
     );
 
-    // Without this flag the upstream never emits a usage frame and the local
-    // ledger records zero forever, which silently disables cost control.
+    // Without this flag the chat upstream never emits a usage frame and the
+    // local ledger records zero forever, which silently disables cost control.
+    // The Responses API has no such field and needs no injection: its usage
+    // arrives on the terminal event.
     let mut upstream_body = body.clone();
-    if stream
+    if surface == Surface::ChatCompletions
+        && stream
         && inject_include_usage(&mut value)
         && let Ok(bytes) = serde_json::to_vec(&value)
     {
@@ -221,8 +270,9 @@ pub(super) async fn chat_completions(
         };
 
         let url = format!(
-            "{}/chat/completions",
-            account.base_url.trim_end_matches('/')
+            "{}{}",
+            account.base_url.trim_end_matches('/'),
+            surface.upstream_path()
         );
         let started_at = now();
         let started = Instant::now();
@@ -268,6 +318,7 @@ pub(super) async fn chat_completions(
                 last_failure = Some(Failure {
                     status: status_for_class(class),
                     kind: class,
+                    code: None,
                     message: format!("could not reach the upstream: {e}"),
                     retry_after: None,
                 });
@@ -299,6 +350,7 @@ pub(super) async fn chat_completions(
                 last_failure = Some(Failure {
                     status: status_for_class(class),
                     kind: class,
+                    code: None,
                     message: format!(
                         "the upstream did not respond within {}s",
                         header_timeout.as_secs()
@@ -371,29 +423,49 @@ pub(super) async fn chat_completions(
                 &request_id,
             );
 
-            let detail = upstream_error_message(&text, &account.api_key)
-                .unwrap_or_else(|| format!("upstream returned HTTP {}", status.as_u16()));
-            // Other maps back to whatever the upstream said; the rest are
-            // remapped so the client sees a class, not a provider quirk.
-            let client_status = if class == UpstreamErrorClass::Other {
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
+            // A provider that answers /responses with 404 or 405 serves only
+            // the chat-completions path. Retrying the same unsupported path on
+            // another account cannot help, and relaying the upstream's 404
+            // would read as a gateway bug.
+            let unsupported =
+                surface == Surface::Responses && matches!(status.as_u16(), 404 | 405);
+            let (client_status, message) = if unsupported {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "provider {provider} has no Responses API; use /v1/chat/completions instead"
+                    ),
+                )
             } else {
-                status_for_class(class)
+                let detail = upstream_error_message(&text, &account.api_key)
+                    .unwrap_or_else(|| format!("upstream returned HTTP {}", status.as_u16()));
+                // Other maps back to whatever the upstream said; the rest are
+                // remapped so the client sees a class, not a provider quirk.
+                let client_status = if class == UpstreamErrorClass::Other {
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
+                } else {
+                    status_for_class(class)
+                };
+                (
+                    client_status,
+                    format!(
+                        "upstream {} ({}) - {}",
+                        status.as_u16(),
+                        class.as_str(),
+                        detail
+                    ),
+                )
             };
             let client_retry = retry_after.or_else(|| state.request.retry_after_for(&provider));
             last_failure = Some(Failure {
                 status: client_status,
                 kind: class,
-                message: format!(
-                    "upstream {} ({}) - {}",
-                    status.as_u16(),
-                    class.as_str(),
-                    detail
-                ),
+                code: unsupported.then_some("unsupported_endpoint"),
+                message,
                 retry_after: client_retry,
             });
 
-            let retryable = should_retry(class, attempt_no, max_attempts);
+            let retryable = !unsupported && should_retry(class, attempt_no, max_attempts);
             let delay = backoff_for(class, attempt_no, retry_after);
             attempt_no += 1;
             if !retryable {
@@ -443,8 +515,8 @@ pub(super) async fn chat_completions(
             status_code: status.as_u16(),
         };
         let meter = match mode {
-            MeterMode::Sse => StreamMeter::sse(),
-            MeterMode::Json => StreamMeter::json(),
+            MeterMode::Sse => StreamMeter::sse_with(surface.dialect()),
+            MeterMode::Json => StreamMeter::json_with(surface.dialect()),
         };
         let idle_timeout = Duration::from_secs(runtime.config().policy.idle_timeout_secs.max(1));
         let relay = RelayStream {
@@ -506,7 +578,7 @@ pub(super) async fn chat_completions(
             }
             error_response_retry(
                 failure.status,
-                failure.kind.as_str(),
+                failure.code.unwrap_or(failure.kind.as_str()),
                 &failure.message,
                 failure.retry_after,
             )
@@ -524,6 +596,9 @@ pub(super) async fn chat_completions(
 struct Failure {
     status: StatusCode,
     kind: UpstreamErrorClass,
+    /// Overrides the client-facing error code when the class name would
+    /// misdescribe the reason.
+    code: Option<&'static str>,
     message: String,
     retry_after: Option<Duration>,
 }
