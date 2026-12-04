@@ -6,8 +6,8 @@ description: Prove light-ai-gateway behavior on the real running app, without re
 # Verify lgw
 
 `lgw` is an OpenAI-compatible gateway that pools provider accounts. The user
-surfaces are `POST /v1/chat/completions`, `GET /v1/models`, `GET /v1/usage`,
-the browser console at `/`, and the `lgw`/`lgwl` commands.
+surfaces are `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`,
+`GET /v1/usage`, the browser console at `/`, and the `lgw`/`lgwl` commands.
 
 The provider is the external boundary. This skill replaces it with a fake
 provider on loopback (`helpers/fake_upstream.py`), so the gateway's own
@@ -56,6 +56,7 @@ The fake provider answers:
 | `GET /v1/usage` | xKiro shape: 5h `0.05/2`, 7d `1/10`, free tokens `1200/10000`, wallet `5` |
 | `GET /v1/models` | one model, `z-ai/glm-5.3-flash` |
 | `POST /v1/chat/completions` | JSON or SSE completion with usage `9/5` tokens |
+| `POST /v1/responses` | Responses JSON, or SSE ending in `response.completed`, with `9/5` tokens and `cached_tokens` 2 |
 | `GET /__stats` | request count, for the doctor check |
 
 It writes every upstream request to `$UPSTREAM_LOG` as one JSON line with the
@@ -156,7 +157,8 @@ directory by hand only after its proof has been reviewed.
 | File | Invocation | What it does |
 |---|---|---|
 | `helpers/run.sh` | `run.sh start\|doctor\|stop\|env [name]` | Owns the lifecycle; `start` builds and waits for `ACTIVE`. |
-| `helpers/fake_upstream.py` | started by `run.sh` | Serves xKiro `/v1/usage`, OpenAI `/v1/chat/completions` (JSON and SSE), `/v1/models` and `/__stats`; appends every request to JSONL. |
+| `helpers/fake_upstream.py` | started by `run.sh` | Serves xKiro `/v1/usage`, OpenAI `/v1/chat/completions` and `/v1/responses` (JSON and SSE), `/v1/models` and `/__stats`; appends every request to JSONL. |
 | `helpers/prove-chat.sh` | `prove-chat.sh [run-name]` | Drives one chat completion and asserts response, upstream request and ledger evidence. |
+| `helpers/prove-responses.sh` | `prove-responses.sh [run-name]` | Drives the Responses JSON and SSE paths and asserts the relayed events, the upstream body and the ledger. |
 
 The maintained journey list is [features/README.md](features/README.md).

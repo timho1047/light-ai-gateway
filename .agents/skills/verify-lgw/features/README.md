@@ -16,6 +16,7 @@ pick one file below and end at its observable state.
 | Feature | Entry point | File |
 |---|---|---|
 | Chat completions | `POST /v1/chat/completions` | [chat-completions.md](chat-completions.md) |
+| Responses API | `POST /v1/responses` | [responses.md](responses.md) |
 | Models and usage | `GET /v1/models`, `GET /v1/usage` | [models-and-usage.md](models-and-usage.md) |
 | Console board | `GET /` | [console-board.md](console-board.md) |
 | Console configuration | `GET /config`, `POST /console/api/config/{validate,apply}` | [console-config.md](console-config.md) |

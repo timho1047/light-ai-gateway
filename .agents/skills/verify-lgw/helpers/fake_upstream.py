@@ -2,7 +2,8 @@
 """Fake provider upstream for light-ai-gateway verification.
 
 Serves the xKiro quota shape on GET /v1/usage, an OpenAI-compatible
-/v1/chat/completions (JSON and SSE) and /v1/models on one loopback listener.
+/v1/chat/completions (JSON and SSE), a /v1/responses surface (JSON and SSE)
+and /v1/models on one loopback listener.
 Every request is appended to --log as one JSON line, so a run can prove what
 the gateway actually sent upstream.
 """
@@ -81,6 +82,72 @@ def sse_body() -> bytes:
     return (out + "data: [DONE]\n\n").encode()
 
 
+RESPONSE_ID = "resp_verify"
+RESPONSE_USAGE = {
+    "input_tokens": 9,
+    "output_tokens": 5,
+    "total_tokens": 14,
+    "input_tokens_details": {"cached_tokens": 2},
+    "output_tokens_details": {"reasoning_tokens": 1},
+}
+
+
+def response_body(status: str = "completed", usage=RESPONSE_USAGE) -> dict:
+    return {
+        "id": RESPONSE_ID,
+        "object": "response",
+        "created_at": int(time.time()),
+        "status": status,
+        "model": MODEL,
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_verify",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "Pong from the fake provider.",
+                        "annotations": [],
+                    }
+                ],
+            }
+        ],
+        "usage": usage,
+    }
+
+
+def responses_sse_body() -> bytes:
+    """The event sequence a streaming Responses call carries.
+
+    The gateway relays these bytes unchanged, so the names and the order are
+    part of the payload a proof compares against.
+    """
+    in_progress = response_body(status="in_progress", usage=None)
+    in_progress["output"] = []
+    events = [
+        ("response.created", {"type": "response.created", "sequence_number": 0, "response": in_progress}),
+        (
+            "response.output_text.delta",
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_verify",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Pong from the fake provider.",
+                "sequence_number": 1,
+            },
+        ),
+        ("response.completed", {"type": "response.completed", "sequence_number": 2, "response": response_body()}),
+    ]
+    out = "".join(
+        "event: " + name + "\ndata: " + json.dumps(payload) + "\n\n"
+        for name, payload in events
+    )
+    return out.encode()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "FakeProvider/1.0"
 
@@ -132,11 +199,18 @@ class Handler(BaseHTTPRequestHandler):
             body = raw.decode(errors="replace")
         self.record(body)
 
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/v1/responses"):
             self.reply(404, {"error": {"message": "not found"}})
             return
         if not self.headers.get("Authorization", "").startswith("Bearer "):
             self.reply(401, {"error": {"message": "missing bearer"}})
+            return
+
+        if self.path == "/v1/responses":
+            if isinstance(body, dict) and body.get("stream") is True:
+                self.reply(200, responses_sse_body(), "text/event-stream")
+            else:
+                self.reply(200, response_body())
             return
 
         stream = isinstance(body, dict) and body.get("stream") is True
