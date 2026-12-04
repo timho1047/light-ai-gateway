@@ -40,7 +40,8 @@ For each request:
    Moving a conversation discards the provider's prompt cache and re-bills the
    whole history at full input price. The session key is the first non-empty of
    `x-session-id`, `x-session-key`, `x-conversation-id`, or the `user` field
-   of the JSON body.
+   of the JSON body. On `/v1/responses`, a non-empty `previous_response_id`
+   comes first.
 3. **Consume-first.** Among candidates below the soft threshold, take the most
    used. Draining one account before moving on minimises switches, and every
    switch costs a cache miss.

@@ -726,16 +726,11 @@ pub(super) fn estimate_request_cost(
 /// client's label may follow a retry to another account at the cost of a cache
 /// miss, while a stored conversation must stay where it is.
 fn session_key(headers: &HeaderMap, body: &Value, surface: Surface) -> Option<SessionKey> {
-    for name in ["x-session-id", "x-session-key", "x-conversation-id"] {
-        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(SessionKey::affinity(value));
-            }
-        }
-    }
-    // A stored Response only resolves on the account that created it, so its
-    // id outranks the client's own user field as a conversation key.
+    // A stored Response only resolves on the account that created it. On this
+    // surface the id therefore outranks every client label: keying the
+    // follow-up on a session header planned a fresh session on another account,
+    // and the provider answered "response not found" for a conversation that
+    // was still there.
     if surface == Surface::Responses
         && let Some(id) = body
             .get("previous_response_id")
@@ -744,6 +739,14 @@ fn session_key(headers: &HeaderMap, body: &Value, surface: Surface) -> Option<Se
             .filter(|id| !id.is_empty())
     {
         return Some(SessionKey::ownership(response_session_key(id)));
+    }
+    for name in ["x-session-id", "x-session-key", "x-conversation-id"] {
+        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(SessionKey::affinity(value));
+            }
+        }
     }
     body.get("user")
         .and_then(Value::as_str)

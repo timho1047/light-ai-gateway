@@ -1592,6 +1592,57 @@ async fn a_previous_response_id_binds_the_follow_up_to_the_serving_account() {
     );
 }
 
+/// The response id names the account that physically holds the conversation.
+/// Keying the follow-up on a session header instead planned a fresh session on
+/// the other account, and the provider answered "response not found" for a
+/// conversation it still had.
+#[tokio::test]
+async fn a_session_header_does_not_move_a_follow_up_off_its_responses_binding() {
+    let (upstream_url, _mock) = spawn_mock(MockMode::ResponsesJson).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    first.text().await.unwrap();
+    wait_for_successes(&fake, 1).await;
+    let serving = {
+        let successes = fake.successes.lock().unwrap();
+        successes[0].plan.qualified_account()
+    };
+
+    let mut follow_up = responses_body(false);
+    follow_up["previous_response_id"] = json!("resp_1");
+    let second = client
+        .post(format!("{addr}/v1/responses"))
+        .header("x-session-id", "sess")
+        .json(&follow_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    second.text().await.unwrap();
+    wait_for_successes(&fake, 2).await;
+
+    let successes = fake.successes.lock().unwrap();
+    assert_eq!(
+        successes[1].plan.session_key.as_deref(),
+        Some("resp:resp_1"),
+        "the stored response id outranks a client session header"
+    );
+    assert_eq!(
+        successes[1].plan.qualified_account(),
+        serving,
+        "the follow-up stays on the account that stored the response"
+    );
+}
+
 /// A retried follow-up must not move the stored conversation.
 ///
 /// The binding names the account that physically holds the response. Pointing

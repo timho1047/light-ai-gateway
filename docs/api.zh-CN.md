@@ -31,6 +31,10 @@
 下一轮带 `previous_response_id` 就落回这里。如果那个账号被 park 了，或者绑定被粘性表挤掉了，
 请求会改绑别的账号，上游回「response not found」，客户端拿到 400。这种情况重发完整输入。
 
+`previous_response_id` 非空时，在这个端点上优先于 `x-session-id`、`x-session-key`、
+`x-conversation-id` 和请求体里的 `user` 字段，因为这个 id 指向保存会话的账号。
+`/v1/chat/completions` 仍然先读会话头。
+
 `background: true` 返回 400 `unsupported_parameter`：这里没有 `GET` 或 `DELETE
 /v1/responses/{id}`，轮询出来的 response 也取不回来。
 

@@ -38,6 +38,11 @@ binding was evicted from the sticky map, the request rebinds to another account
 and the provider answers "response not found", which reaches the client as a 400.
 Resend the full input in that case.
 
+A non-empty `previous_response_id` outranks `x-session-id`, `x-session-key`,
+`x-conversation-id` and the body's `user` field on this surface, because the id
+names the account that holds the conversation. `/v1/chat/completions` reads a
+session header first.
+
 `background: true` answers 400 `unsupported_parameter`: there is no `GET` or
 `DELETE /v1/responses/{id}` here, so a polled response could never be retrieved.
 
