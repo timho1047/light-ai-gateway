@@ -51,7 +51,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Which OpenAI-compatible endpoint a request arrived on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Surface {
+pub(super) enum Surface {
     ChatCompletions,
     Responses,
 }
@@ -186,6 +186,7 @@ async fn proxy(
         &route.provider,
         &route.model,
         &value,
+        surface,
     );
 
     // Without this flag the chat upstream never emits a usage frame and the
@@ -676,22 +677,32 @@ fn record_attempt_failure(
     backend.record_failure(reservation, class, retry_after, None, attempt);
 }
 
+/// The output cap the request declared, in the field its surface reads.
+///
+/// Each surface has its own field and ignores the others, so reading all three
+/// let a chat-only max_tokens shrink a Responses estimate: a request declaring a
+/// 1000-token output and a stray max_tokens of 1 was priced as a one-token
+/// answer, which hands the hard gate a request that looks almost free.
+fn declared_cap(body: &Value, surface: Surface) -> Option<u64> {
+    let fields: &[&str] = match surface {
+        Surface::ChatCompletions => &["max_tokens", "max_completion_tokens"],
+        Surface::Responses => &["max_output_tokens"],
+    };
+    fields
+        .iter()
+        .find_map(|name| body.get(*name).and_then(Value::as_u64))
+}
+
 pub(super) fn estimate_request_cost(
     backend: &dyn RequestBackend,
     runtime: &Runtime,
     provider: &str,
     model: &str,
     body: &Value,
+    surface: Surface,
 ) -> Decimal {
     let prompt = crate::meter::estimate_prompt_tokens(body);
-    let max_tokens = body
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| body.get("max_completion_tokens").and_then(Value::as_u64))
-        // The Responses API names the same cap max_output_tokens. Missing it
-        // reserved the 1024-token fallback for a request that declared far less.
-        .or_else(|| body.get("max_output_tokens").and_then(Value::as_u64));
-    let completion = crate::meter::estimate_completion_tokens(max_tokens, prompt);
+    let completion = crate::meter::estimate_completion_tokens(declared_cap(body, surface), prompt);
     let probe = TokenUsage {
         prompt_tokens: prompt,
         completion_tokens: completion,

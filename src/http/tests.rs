@@ -1,6 +1,6 @@
 //! Unit tests for the HTTP layer: a mock upstream, a fake backend and the routes.
 
-use super::chat::{Finalizer, RelayStream};
+use super::chat::{Finalizer, RelayStream, Surface};
 use super::*;
 use crate::accounts::{Pool, gate};
 use crate::config::{Config, SecretRef};
@@ -4271,6 +4271,7 @@ fn a_model_weight_scales_the_gate_estimate_but_not_the_price() {
         "mock",
         "mock/model",
         &body,
+        Surface::ChatCompletions,
     );
     let weighted_estimate = crate::http::chat::estimate_request_cost(
         weighted.as_ref(),
@@ -4278,6 +4279,7 @@ fn a_model_weight_scales_the_gate_estimate_but_not_the_price() {
         "mock",
         "mock/model",
         &body,
+        Surface::ChatCompletions,
     );
     assert_eq!(weighted_estimate, plain_estimate * Decimal::new(5, 1));
 }
@@ -4292,25 +4294,63 @@ fn a_declared_output_cap_sizes_the_request_estimate() {
     });
     let mut capped = uncapped.clone();
     capped["max_output_tokens"] = json!(32);
+    // The same body shape, so only the field name differs and the two prompts
+    // match exactly.
     let mut chat_capped = uncapped.clone();
     chat_capped["max_tokens"] = json!(32);
+    let mut chat_capped_by_completion_field = uncapped.clone();
+    chat_capped_by_completion_field["max_completion_tokens"] = json!(32);
 
-    let estimate = |body: &Value| {
+    let estimate = |body: &Value, surface: Surface| {
         crate::http::chat::estimate_request_cost(
             fake.as_ref(),
             &runtime,
             "mock",
             "mock/model",
             body,
+            surface,
         )
     };
     assert_eq!(
-        estimate(&capped),
-        estimate(&chat_capped),
+        estimate(&capped, Surface::Responses),
+        estimate(&chat_capped, Surface::ChatCompletions),
         "max_output_tokens declares the same cap as max_tokens"
     );
     assert!(
-        estimate(&capped) < estimate(&uncapped),
+        estimate(&capped, Surface::Responses) < estimate(&uncapped, Surface::Responses),
         "a 32-token cap must price below the 1024-token fallback"
+    );
+    assert_eq!(
+        estimate(&chat_capped, Surface::ChatCompletions),
+        estimate(&chat_capped_by_completion_field, Surface::ChatCompletions),
+        "max_completion_tokens still caps a chat request"
+    );
+
+    // Each surface reads only its own field. A chat-only max_tokens riding
+    // along in a Responses body is a field the provider ignores, so reading it
+    // shrank the gate to one token and priced a 1000-token request as free.
+    let mut stray = json!({
+        "model": "mock/model",
+        "input": "hello",
+        "max_output_tokens": 1000,
+    });
+    let declared = estimate(&stray, Surface::Responses);
+    stray["max_tokens"] = json!(1);
+    assert_eq!(
+        estimate(&stray, Surface::Responses),
+        declared,
+        "a stray max_tokens must not shrink a Responses estimate"
+    );
+    let mut chat_stray = json!({
+        "model": "mock/model",
+        "input": "hello",
+        "max_tokens": 1000,
+    });
+    let chat_declared = estimate(&chat_stray, Surface::ChatCompletions);
+    chat_stray["max_output_tokens"] = json!(1);
+    assert_eq!(
+        estimate(&chat_stray, Surface::ChatCompletions),
+        chat_declared,
+        "and a stray max_output_tokens must not shrink a chat estimate"
     );
 }
