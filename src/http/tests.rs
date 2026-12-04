@@ -353,6 +353,8 @@ struct FakeBackend {
     pool: Pool,
     successes: Mutex<Vec<RecordedSuccess>>,
     failures: Mutex<Vec<RecordedFailure>>,
+    /// Session keys settlement bound to a serving account.
+    rebinds: Mutex<Vec<(String, String)>>,
     /// The last configuration published through the apply seam, if any.
     applied: Mutex<Option<Config>>,
     /// How many times a configuration was published, so a test can prove the
@@ -376,6 +378,7 @@ impl FakeBackend {
             pool,
             successes: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
+            rebinds: Mutex::new(Vec::new()),
             applied: Mutex::new(None),
             applied_count: std::sync::atomic::AtomicUsize::new(0),
             usage: Mutex::new(None),
@@ -391,6 +394,7 @@ impl FakeBackend {
             pool,
             successes: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
+            rebinds: Mutex::new(Vec::new()),
             applied: Mutex::new(None),
             applied_count: std::sync::atomic::AtomicUsize::new(0),
             usage: Mutex::new(None),
@@ -538,6 +542,14 @@ impl RequestBackend for FakeBackend {
             class,
             attempt,
         });
+    }
+
+    fn rebind_session(&self, session_key: &str, qualified_account: &str) {
+        self.rebinds
+            .lock()
+            .unwrap()
+            .push((session_key.to_string(), qualified_account.to_string()));
+        self.pool.rebind(session_key, qualified_account);
     }
 }
 
@@ -1388,7 +1400,13 @@ async fn responses_stream_is_relayed_byte_for_byte_and_metered() {
         success.attempt.ttft_ms.is_some(),
         "a text delta defines TTFT"
     );
+    let serving = success.plan.qualified_account();
     drop(successes);
+    assert_eq!(
+        fake.rebinds.lock().unwrap().as_slice(),
+        [("resp:resp_1".to_string(), serving)],
+        "settlement binds the response id the stream reported"
+    );
 
     let bodies = mock.bodies.lock().unwrap();
     assert_eq!(bodies.len(), 1);
@@ -1456,6 +1474,81 @@ async fn a_provider_without_a_responses_endpoint_is_reported_unsupported() {
     );
     let failures = fake.failures.lock().unwrap();
     assert_eq!(failures.len(), 1, "the rejected attempt stays in the ledger");
+}
+
+#[tokio::test]
+async fn a_background_response_is_rejected_before_planning() {
+    let (upstream_url, mock) = spawn_mock(MockMode::ResponsesJson).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+    let mut body = responses_body(false);
+    body["background"] = json!(true);
+
+    let response = reqwest::Client::new()
+        .post(format!("{addr}/v1/responses"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "unsupported_parameter");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 0, "no upstream call");
+    assert_eq!(fake.pool.in_flight_total(), 0, "no account was planned");
+    assert!(fake.successes.lock().unwrap().is_empty());
+    assert!(fake.failures.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_previous_response_id_binds_the_follow_up_to_the_serving_account() {
+    let (upstream_url, _mock) = spawn_mock(MockMode::ResponsesJson).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    first.text().await.unwrap();
+    wait_for_successes(&fake, 1).await;
+    let serving = {
+        let successes = fake.successes.lock().unwrap();
+        successes[0].plan.qualified_account()
+    };
+    assert_eq!(
+        fake.rebinds.lock().unwrap().as_slice(),
+        [("resp:resp_1".to_string(), serving.clone())],
+        "a non-streaming body reports its top-level id at settlement"
+    );
+
+    let mut follow_up = responses_body(false);
+    follow_up["previous_response_id"] = json!("resp_1");
+    let second = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&follow_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    second.text().await.unwrap();
+    wait_for_successes(&fake, 2).await;
+
+    let successes = fake.successes.lock().unwrap();
+    assert_eq!(
+        successes[1].plan.session_key.as_deref(),
+        Some("resp:resp_1"),
+        "the response id keys the follow-up's session"
+    );
+    assert_eq!(
+        successes[1].plan.qualified_account(),
+        serving,
+        "the follow-up stays on the account that stored the response"
+    );
 }
 
 #[tokio::test]

@@ -150,7 +150,20 @@ async fn proxy(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let session_key = session_key(&headers, &value);
+    // A background response hands the client an id to poll. Serving that needs
+    // GET and DELETE /v1/responses/{id} and a way to find the account holding
+    // the response, neither of which this gateway has. Reject it before the
+    // pool commits an account or the upstream is called.
+    if surface == Surface::Responses
+        && value.get("background").and_then(Value::as_bool) == Some(true)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "unsupported_parameter",
+            "background responses are not supported: this gateway cannot retrieve a response by id",
+        );
+    }
+    let session_key = session_key(&headers, &value, surface);
     let request_id = uuid::Uuid::new_v4().to_string();
     // Captured outside the retry loop so a total failure can still be recorded.
     let request_started = now();
@@ -714,7 +727,7 @@ pub(super) fn estimate_request_cost(
     raw * runtime.config().budget_weight(provider, model)
 }
 
-fn session_key(headers: &HeaderMap, body: &Value) -> Option<String> {
+fn session_key(headers: &HeaderMap, body: &Value, surface: Surface) -> Option<String> {
     for name in ["x-session-id", "x-session-key", "x-conversation-id"] {
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
             let value = value.trim();
@@ -723,11 +736,30 @@ fn session_key(headers: &HeaderMap, body: &Value) -> Option<String> {
             }
         }
     }
+    // A stored Response only resolves on the account that created it, so its
+    // id outranks the client's own user field as a conversation key.
+    if surface == Surface::Responses
+        && let Some(id) = body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    {
+        return Some(response_session_key(id));
+    }
     body.get("user")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// The sticky-map key for a stored Response.
+///
+/// The prefix keeps a response id from colliding with a client's session
+/// header, which is an opaque string of the client's choosing.
+fn response_session_key(response_id: &str) -> String {
+    format!("resp:{response_id}")
 }
 
 fn provider_request_id(headers: &HeaderMap) -> Option<String> {
@@ -883,6 +915,15 @@ impl RelayStream {
             retries: f.attempt_no.saturating_sub(1),
             provider_request_id: f.provider_request_id.clone(),
         };
+        // A stored Response only resolves on the account that created it: bind
+        // the id while the reservation still names that account, so the next
+        // turn's previous_response_id lands here through the sticky map.
+        if let Some(response_id) = result.response_id.as_deref() {
+            f.backend.rebind_session(
+                &response_session_key(response_id),
+                &f.reservation.qualified_account(),
+            );
+        }
         f.backend
             .record_success(f.reservation, &result.usage, budget_cost, attempt, record);
     }

@@ -52,6 +52,12 @@ pub struct SseResult {
     pub usage: TokenUsage,
     pub saw_done: bool,
     pub content_chunks: u64,
+    /// The Response object id the upstream reported, when it reported one.
+    ///
+    /// A follow-up turn names this id in `previous_response_id`, and only the
+    /// account that stored the response can answer it. Settlement binds the id
+    /// to the account that served this request so the next turn finds it.
+    pub response_id: Option<String>,
     /// Set when the stream carried an error frame.
     ///
     /// Some providers answer with HTTP 200 and only report the failure inside
@@ -136,6 +142,10 @@ impl SseMeter {
         let Ok(value) = serde_json::from_str::<Value>(payload) else {
             return obs;
         };
+
+        if let Some(id) = event_response_id(&value, self.dialect) {
+            self.inner.response_id = Some(id.to_string());
+        }
 
         // An error delivered inside the stream, after a 200. Recorded so the
         // request is not counted as a success, while the bytes are still relayed
@@ -315,6 +325,14 @@ impl StreamMeter {
                             self.sse.inner.content_chunks += 1;
                             self.sse.content_chars = self.sse.content_chars.saturating_add(len);
                         }
+                        if self.sse.dialect == MeterDialect::Responses
+                            && let Some(id) = value
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                        {
+                            self.sse.inner.response_id = Some(id.to_string());
+                        }
                         self.sse.inner.saw_done = true;
                     }
                 }
@@ -386,6 +404,27 @@ fn stream_error(value: &Value, dialect: MeterDialect) -> Option<String> {
         };
     }
     value.get("error").and_then(error_label)
+}
+
+/// The Response object id an SSE frame reports, when it reports one.
+///
+/// Only `response.created` and `response.completed` name the stored Response a
+/// follow-up can call back into. A chat completion id is a different object and
+/// cannot be replayed as a conversation.
+fn event_response_id(v: &Value, dialect: MeterDialect) -> Option<&str> {
+    if dialect != MeterDialect::Responses {
+        return None;
+    }
+    if !matches!(
+        v.get("type").and_then(Value::as_str),
+        Some("response.created" | "response.completed")
+    ) {
+        return None;
+    }
+    v.get("response")
+        .and_then(|response| response.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
 }
 
 fn error_label(err: &Value) -> Option<String> {
@@ -1104,6 +1143,7 @@ mod tests {
         let r = m.finish();
         assert!(r.saw_done());
         assert_eq!(r.usage.prompt_tokens, 25);
+        assert_eq!(r.response_id.as_deref(), Some("resp_1"));
     }
 
     /// The Responses API has no [DONE] sentinel. Only its own terminal events
@@ -1185,6 +1225,11 @@ mod tests {
         assert_eq!(r.usage.reasoning_tokens, 4);
         assert!(r.usage.measured);
         assert!(r.saw_done(), "a complete JSON body is a complete response");
+        assert_eq!(
+            r.response_id.as_deref(),
+            Some("resp_1"),
+            "a non-streaming body names its Response at the top level"
+        );
     }
 
     /// The default dialect stays chat completions: its own usage field names
@@ -1207,6 +1252,10 @@ mod tests {
 
         let r = m.finish();
         assert!(r.saw_done());
+        assert_eq!(
+            r.response_id, None,
+            "a chat completion id cannot be replayed as a conversation"
+        );
         assert!(r.usage.measured);
         assert_eq!(r.content_chunks, 1);
     }

@@ -149,6 +149,14 @@ pub trait RequestBackend: RuntimeSource {
         record: RequestRecord,
     );
 
+    /// Bind a stored conversation to the account that can replay it.
+    ///
+    /// A Responses follow-up that names `previous_response_id` only resolves on
+    /// the account that stored the response. Settlement binds the id, and the
+    /// next turn's sticky lookup lands there. A backend with no pool has
+    /// nothing to bind.
+    fn rebind_session(&self, _session_key: &str, _qualified_account: &str) {}
+
     fn record_failure(
         &self,
         reservation: Reservation,
@@ -455,6 +463,10 @@ impl RequestBackend for GatewayBackend {
     ) {
         self.gateway
             .record_success(reservation, usage, budget_cost, attempt, record);
+    }
+
+    fn rebind_session(&self, session_key: &str, qualified_account: &str) {
+        self.gateway.pool.rebind(session_key, qualified_account);
     }
 
     fn record_failure(
