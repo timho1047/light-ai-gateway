@@ -27,7 +27,7 @@ use super::{
     AppState, RequestBackend, error_response, error_response_retry, read_bounded,
     upstream_error_message,
 };
-use crate::accounts::{AttemptPlan, PlanError, Reservation};
+use crate::accounts::{AttemptPlan, PlanError, Reservation, SessionKey};
 use crate::domain::{AttemptRecord, GateClass, RequestRecord, RequestStatus, TokenUsage, now};
 use crate::error::{ErrorSignals, UpstreamErrorClass, parse_error_body, parse_retry_after};
 use crate::runtime::Runtime;
@@ -224,7 +224,7 @@ async fn proxy(
         let reservation = match state.request.plan(
             &runtime,
             &client_model,
-            session_key.as_deref(),
+            session_key.as_ref(),
             est_cost,
             &request_id,
             attempt_no,
@@ -552,7 +552,7 @@ async fn proxy(
                 state.request.record_failed_request(RequestRecord {
                     request_id: request_id.clone(),
                     ts: request_started,
-                    session_key: session_key.clone(),
+                    session_key: session_key.as_ref().map(|key| key.value().to_string()),
                     client_model: client_model.clone(),
                     provider: plan.provider.clone(),
                     account_id: plan.account_id.clone(),
@@ -709,12 +709,17 @@ pub(super) fn estimate_request_cost(
     raw * runtime.config().budget_weight(provider, model)
 }
 
-fn session_key(headers: &HeaderMap, body: &Value, surface: Surface) -> Option<String> {
+/// The conversation key for a request, and what a moved key would cost.
+///
+/// The kind travels with the key because the two are not interchangeable: a
+/// client's label may follow a retry to another account at the cost of a cache
+/// miss, while a stored conversation must stay where it is.
+fn session_key(headers: &HeaderMap, body: &Value, surface: Surface) -> Option<SessionKey> {
     for name in ["x-session-id", "x-session-key", "x-conversation-id"] {
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
             let value = value.trim();
             if !value.is_empty() {
-                return Some(value.to_string());
+                return Some(SessionKey::affinity(value));
             }
         }
     }
@@ -727,13 +732,13 @@ fn session_key(headers: &HeaderMap, body: &Value, surface: Surface) -> Option<St
             .map(str::trim)
             .filter(|id| !id.is_empty())
     {
-        return Some(response_session_key(id));
+        return Some(SessionKey::ownership(response_session_key(id)));
     }
     body.get("user")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(SessionKey::affinity)
 }
 
 /// The sticky-map key for a stored Response.

@@ -15,7 +15,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-use crate::accounts::{AttemptPlan, PlanError, Reservation};
+use crate::accounts::{AttemptPlan, PlanError, Reservation, SessionKey};
 use crate::config::{Config, ResolvedRoute};
 use crate::domain::{Account, ApiKey, AttemptRecord, RequestRecord, TokenUsage};
 use crate::error::UpstreamErrorClass;
@@ -85,7 +85,7 @@ pub trait RequestBackend: RuntimeSource {
         &self,
         runtime: &Runtime,
         client_model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,
@@ -373,7 +373,7 @@ impl RequestBackend for GatewayBackend {
         &self,
         runtime: &Runtime,
         client_model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,

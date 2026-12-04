@@ -4,7 +4,7 @@
 //! pool, the price table, the quota probes, and the database writer, and it is
 //! the only place that decides which pot of money pays for a request.
 
-use crate::accounts::{PlanError, Pool, Reservation};
+use crate::accounts::{PlanError, Pool, Reservation, SessionKey};
 use crate::config::{Config, ResolvedRoute};
 use crate::domain::{Account, AttemptRecord, GateKind, RequestRecord, TokenUsage, now};
 use crate::error::UpstreamErrorClass;
@@ -156,7 +156,7 @@ impl Gateway {
         &self,
         runtime: &Runtime,
         client_model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,

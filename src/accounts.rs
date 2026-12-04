@@ -144,6 +144,58 @@ pub struct AttemptPlan {
     pub estimated_cost: Decimal,
 }
 
+/// What a session key is for, which decides whether a retry may move it.
+///
+/// The two kinds cost different things to get wrong. A client's own label is
+/// worth keeping on one account for the prompt cache, and moving it costs
+/// exactly one cache miss. A stored conversation lives in one account's storage,
+/// so moving that binding does not lose a cache: it loses the conversation, and
+/// no later retry can put it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    /// A label the client chose for its own conversation.
+    Affinity,
+    /// A conversation only one account can replay, such as the id a stored
+    /// Response was minted under.
+    Ownership,
+}
+
+impl SessionKind {
+    /// Whether choosing a different account may repoint this key.
+    fn binds_on_selection(self) -> bool {
+        matches!(self, SessionKind::Affinity)
+    }
+}
+
+/// A session key together with what a move would cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionKey {
+    value: String,
+    kind: SessionKind,
+}
+
+impl SessionKey {
+    /// A client-chosen conversation label.
+    pub fn affinity(value: impl Into<String>) -> Self {
+        SessionKey {
+            value: value.into(),
+            kind: SessionKind::Affinity,
+        }
+    }
+
+    /// A conversation that only the bound account can replay.
+    pub fn ownership(value: impl Into<String>) -> Self {
+        SessionKey {
+            value: value.into(),
+            kind: SessionKind::Ownership,
+        }
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+}
+
 impl AttemptPlan {
     /// Stable key used for sticky session binding.
     pub fn sticky_key(&self) -> Option<&str> {
@@ -888,6 +940,11 @@ impl Pool {
     /// remains acceptable it wins regardless of utilisation, because moving a
     /// session discards the upstream prompt cache and re-bills the whole
     /// conversation at full input price.
+    ///
+    /// Only an affinity key is rewritten here. An ownership key names the one
+    /// account that holds the conversation, so binding it to whatever account a
+    /// retry happened to reach would silently point every later turn at an
+    /// account that does not have it.
     // Seven arguments, and each one is a different question: which provider and
     // model, which session, what it costs, which request and attempt this is, and
     // which accounts are already spent for it. Bundling them into a struct would
@@ -897,7 +954,7 @@ impl Pool {
         &self,
         provider: &str,
         model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,
@@ -1012,7 +1069,7 @@ impl Pool {
         // Sticky affinity first: keeping a live session on its account is worth
         // more than any utilisation ordering.
         if let Some(key) = session_key
-            && let Some(bound) = inner.sticky.get(key).cloned()
+            && let Some(bound) = inner.sticky.get(key.value()).cloned()
         {
             let mut bound_untried: Option<&Cand> = None;
             let mut bound_tried: Option<&Cand> = None;
@@ -1056,7 +1113,7 @@ impl Pool {
                     account_id: cand.id.clone(),
                     provider: provider.to_string(),
                     model: model.to_string(),
-                    session_key: session_key.map(str::to_string),
+                    session_key: session_key.map(|key| key.value().to_string()),
                     coverage,
                     // The pool knows nothing about price windows; the router
                     // sets this once it has resolved the schedule.
@@ -1147,10 +1204,12 @@ impl Pool {
                 .unwrap_or(below[0])
         };
 
-        if let Some(key) = session_key {
+        if let Some(key) = session_key
+            && key.kind.binds_on_selection()
+        {
             // Sticky binds to the canonical identity, so two providers using the
             // same account id can never bind to each other.
-            bind_sticky(&mut inner, key, &chosen.qualified);
+            bind_sticky(&mut inner, key.value(), &chosen.qualified);
         }
 
         let plan = AttemptPlan {
@@ -1158,7 +1217,7 @@ impl Pool {
             account_id: chosen.id.clone(),
             provider: provider.to_string(),
             model: model.to_string(),
-            session_key: session_key.map(str::to_string),
+            session_key: session_key.map(|key| key.value().to_string()),
             coverage,
             tier: TierKey::Default,
             attempt_no,
@@ -1668,7 +1727,15 @@ mod tests {
             &policy(),
         );
         let first = pool
-            .select("p", "", Some("s1"), Decimal::ONE, "r1", 0, &[])
+            .select(
+                "p",
+                "",
+                Some(&SessionKey::affinity("s1")),
+                Decimal::ONE,
+                "r1",
+                0,
+                &[],
+            )
             .expect("one account is eligible");
         assert_eq!(first.plan().account_id, "a");
         first.settle(Decimal::ZERO, false);
@@ -1698,7 +1765,15 @@ mod tests {
         assert_eq!(kept.gates[0].used, Decimal::from(4));
 
         let again = pool
-            .select("p", "", Some("s1"), Decimal::ONE, "r2", 0, &[])
+            .select(
+                "p",
+                "",
+                Some(&SessionKey::affinity("s1")),
+                Decimal::ONE,
+                "r2",
+                0,
+                &[],
+            )
             .expect("the sticky session still has an account");
         assert_eq!(again.plan().account_id, "a", "sticky binding survives");
         again.settle(Decimal::ZERO, false);
@@ -2221,12 +2296,28 @@ mod tests {
             &policy(),
         );
         let first = p
-            .select("xkiro", "m", Some("sess"), Decimal::ONE, "r", 1, &[])
+            .select(
+                "xkiro",
+                "m",
+                Some(&SessionKey::affinity("sess")),
+                Decimal::ONE,
+                "r",
+                1,
+                &[],
+            )
             .unwrap();
         assert_eq!(first.qualified_account(), "xkiro/acc-1");
         // Same session key, different provider: must not follow the binding.
         let other = p
-            .select("commandcode", "m", Some("sess"), Decimal::ONE, "r", 1, &[])
+            .select(
+                "commandcode",
+                "m",
+                Some(&SessionKey::affinity("sess")),
+                Decimal::ONE,
+                "r",
+                1,
+                &[],
+            )
             .unwrap();
         assert_eq!(other.qualified_account(), "commandcode/acc-1");
     }
@@ -2333,13 +2424,29 @@ mod tests {
             &policy(),
         );
         let first = p
-            .select("p", "m", Some("sess"), Decimal::ONE, "r", 1, &[])
+            .select(
+                "p",
+                "m",
+                Some(&SessionKey::affinity("sess")),
+                Decimal::ONE,
+                "r",
+                1,
+                &[],
+            )
             .unwrap();
         assert_eq!(first.account_id, "a");
         // Account a is now the busiest, but the session must not move: moving
         // it would discard the prompt cache.
         let second = p
-            .select("p", "m", Some("sess"), Decimal::ONE, "r2", 1, &[])
+            .select(
+                "p",
+                "m",
+                Some(&SessionKey::affinity("sess")),
+                Decimal::ONE,
+                "r2",
+                1,
+                &[],
+            )
             .unwrap();
         assert_eq!(second.account_id, "a");
     }
@@ -2507,14 +2614,30 @@ mod tests {
             &policy(),
         );
         let _ = p
-            .select("p", "m", Some("s"), Decimal::ONE, "r", 1, &[])
+            .select(
+                "p",
+                "m",
+                Some(&SessionKey::affinity("s")),
+                Decimal::ONE,
+                "r",
+                1,
+                &[],
+            )
             .unwrap();
         p.note_error("p/a", UpstreamErrorClass::QuotaExhausted, None, None);
         let a = p.account("p/a").unwrap();
         assert_eq!(a.state, AccountState::Parked);
         assert!(
-            p.select("p", "m", Some("s"), Decimal::ONE, "r2", 1, &[])
-                .is_err()
+            p.select(
+                "p",
+                "m",
+                Some(&SessionKey::affinity("s")),
+                Decimal::ONE,
+                "r2",
+                1,
+                &[]
+            )
+            .is_err()
         );
     }
 
@@ -3036,13 +3159,21 @@ mod tests {
             &policy(),
         );
         let first = p
-            .select("p", "m", Some("sess"), Decimal::ONE, "r", 1, &[])
+            .select(
+                "p",
+                "m",
+                Some(&SessionKey::affinity("sess")),
+                Decimal::ONE,
+                "r",
+                1,
+                &[],
+            )
             .unwrap();
         let second = p
             .select(
                 "p",
                 "m",
-                Some("sess"),
+                Some(&SessionKey::affinity("sess")),
                 Decimal::ONE,
                 "r",
                 2,
@@ -3115,8 +3246,16 @@ mod tests {
         // in-flight gate would otherwise fill the account's headroom first.
         for i in 0..(MAX_STICKY_SESSIONS + 64) {
             let key = format!("s{i}");
-            p.select("p", "m", Some(&key), Decimal::ZERO, "r", 1, &[])
-                .unwrap();
+            p.select(
+                "p",
+                "m",
+                Some(&SessionKey::affinity(key.clone())),
+                Decimal::ZERO,
+                "r",
+                1,
+                &[],
+            )
+            .unwrap();
         }
         assert!(
             p.tracked_sessions() <= MAX_STICKY_SESSIONS,
@@ -3136,8 +3275,16 @@ mod tests {
             vec![acct("a", "p", vec![cover(100, 0)], AccountState::Active)],
             &policy(),
         );
-        p.select("p", "m", Some("sess"), Decimal::ONE, "r", 1, &[])
-            .unwrap();
+        p.select(
+            "p",
+            "m",
+            Some(&SessionKey::affinity("sess")),
+            Decimal::ONE,
+            "r",
+            1,
+            &[],
+        )
+        .unwrap();
         assert_eq!(p.tracked_sessions(), 1);
 
         p.note_error("p/a", UpstreamErrorClass::QuotaExhausted, None, None);

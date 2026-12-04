@@ -1129,9 +1129,7 @@ mod tests {
         let obs = m.feed_line(
             r#"data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":25,"output_tokens":15,"total_tokens":40,"input_tokens_details":{"cached_tokens":10},"output_tokens_details":{"reasoning_tokens":4}}}}"#,
         );
-        let usage = obs
-            .usage
-            .expect("the terminal event carries the reading");
+        let usage = obs.usage.expect("the terminal event carries the reading");
         assert_eq!(usage.prompt_tokens, 25);
         assert_eq!(usage.completion_tokens, 15);
         assert_eq!(usage.cached_tokens, 10);

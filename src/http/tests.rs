@@ -39,6 +39,10 @@ enum MockMode {
     ResponsesStream,
     /// A non-streaming Responses-API JSON body.
     ResponsesJson,
+    /// Responses JSON for the first two calls, then the sequence a retried
+    /// follow-up produces: a transient failure on the serving account, and the
+    /// "no such response" a different account answers with.
+    ResponsesFailsOnRetriedFollowUp,
     /// A provider that serves only /chat/completions: /responses is a 404.
     ResponsesUnsupported,
 }
@@ -249,7 +253,36 @@ async fn mock_responses(
         .lock()
         .unwrap()
         .push(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
-    m.calls.fetch_add(1, Ordering::SeqCst);
+    let call = m.calls.fetch_add(1, Ordering::SeqCst);
+
+    if m.mode == MockMode::ResponsesFailsOnRetriedFollowUp {
+        // The account that holds the response has a transient failure, so the
+        // request retries onto one that holds nothing, and that account says so
+        // the way a real provider does.
+        match call {
+            1 => {
+                let mut response = Response::new(Body::from(
+                    r#"{"error":{"message":"overloaded","type":"server_error","code":"server_error"}}"#,
+                ));
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                return response;
+            }
+            2 => {
+                let mut response = Response::new(Body::from(
+                    r#"{"error":{"message":"Previous response with id 'resp_1' not found.","type":"invalid_request_error","code":"previous_response_not_found"}}"#,
+                ));
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                return response;
+            }
+            _ => {}
+        }
+    }
 
     if m.mode == MockMode::ResponsesUnsupported {
         let mut response = Response::new(Body::from(
@@ -438,7 +471,7 @@ impl RequestBackend for FakeBackend {
         &self,
         runtime: &Runtime,
         client_model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,
@@ -1476,7 +1509,11 @@ async fn a_provider_without_a_responses_endpoint_is_reported_as_a_bad_request() 
         "a request the provider rejected is not retried on another account"
     );
     let failures = fake.failures.lock().unwrap();
-    assert_eq!(failures.len(), 1, "the rejected attempt stays in the ledger");
+    assert_eq!(
+        failures.len(),
+        1,
+        "the rejected attempt stays in the ledger"
+    );
     assert_eq!(failures[0].class, UpstreamErrorClass::BadRequest);
 }
 
@@ -1552,6 +1589,72 @@ async fn a_previous_response_id_binds_the_follow_up_to_the_serving_account() {
         successes[1].plan.qualified_account(),
         serving,
         "the follow-up stays on the account that stored the response"
+    );
+}
+
+/// A retried follow-up must not move the stored conversation.
+///
+/// The binding names the account that physically holds the response. Pointing
+/// it at whatever account a retry reached converts one transient failure into
+/// permanent data loss: every later turn is sent to an account holding nothing,
+/// and the retry that moved it is no longer visible to explain why.
+#[tokio::test]
+async fn a_retried_follow_up_leaves_the_stored_conversation_on_its_account() {
+    let (upstream_url, _mock) = spawn_mock(MockMode::ResponsesFailsOnRetriedFollowUp).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    first.text().await.unwrap();
+    wait_for_successes(&fake, 1).await;
+    let owner = {
+        let successes = fake.successes.lock().unwrap();
+        successes[0].plan.qualified_account()
+    };
+
+    // The follow-up finds its owner overloaded, retries onto the other account,
+    // and that account answers "no such response".
+    let mut follow_up = responses_body(false);
+    follow_up["previous_response_id"] = json!("resp_1");
+    let second = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&follow_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        second.status(),
+        400,
+        "the provider's not-found reaches the client as a bad request"
+    );
+
+    // The next turn of the same conversation must go back to the account that
+    // holds it, which is where the conversation can still be replayed.
+    let mut third = responses_body(false);
+    third["previous_response_id"] = json!("resp_1");
+    let third = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&third)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), 200);
+    third.text().await.unwrap();
+    wait_for_successes(&fake, 2).await;
+    let rebound_to = {
+        let successes = fake.successes.lock().unwrap();
+        successes[1].plan.qualified_account()
+    };
+    assert_eq!(
+        rebound_to, owner,
+        "the binding still names the account that holds the conversation"
     );
 }
 
@@ -4193,7 +4296,13 @@ fn a_declared_output_cap_sizes_the_request_estimate() {
     chat_capped["max_tokens"] = json!(32);
 
     let estimate = |body: &Value| {
-        crate::http::chat::estimate_request_cost(fake.as_ref(), &runtime, "mock", "mock/model", body)
+        crate::http::chat::estimate_request_cost(
+            fake.as_ref(),
+            &runtime,
+            "mock",
+            "mock/model",
+            body,
+        )
     };
     assert_eq!(
         estimate(&capped),
