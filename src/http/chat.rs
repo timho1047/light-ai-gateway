@@ -331,7 +331,6 @@ async fn proxy(
                 last_failure = Some(Failure {
                     status: status_for_class(class),
                     kind: class,
-                    code: None,
                     message: format!("could not reach the upstream: {e}"),
                     retry_after: None,
                 });
@@ -363,7 +362,6 @@ async fn proxy(
                 last_failure = Some(Failure {
                     status: status_for_class(class),
                     kind: class,
-                    code: None,
                     message: format!(
                         "the upstream did not respond within {}s",
                         header_timeout.as_secs()
@@ -436,49 +434,36 @@ async fn proxy(
                 &request_id,
             );
 
-            // A provider that answers /responses with 404 or 405 serves only
-            // the chat-completions path. Retrying the same unsupported path on
-            // another account cannot help, and relaying the upstream's 404
-            // would read as a gateway bug.
-            let unsupported =
-                surface == Surface::Responses && matches!(status.as_u16(), 404 | 405);
-            let (client_status, message) = if unsupported {
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "provider {provider} has no Responses API; use /v1/chat/completions instead"
-                    ),
-                )
+            // A 404 or 405 is reported exactly as it is on chat completions: a
+            // bad request carrying the provider's own message. The status alone
+            // does not say the endpoint is missing -- a provider that has just
+            // served a response answers 404 previous_response_not_found for a
+            // conversation it does not hold -- so guessing a missing endpoint
+            // from the status replaced the one fact the client could act on
+            // with a wrong claim.
+            let detail = upstream_error_message(&text, &account.api_key)
+                .unwrap_or_else(|| format!("upstream returned HTTP {}", status.as_u16()));
+            // Other maps back to whatever the upstream said; the rest are
+            // remapped so the client sees a class, not a provider quirk.
+            let client_status = if class == UpstreamErrorClass::Other {
+                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
             } else {
-                let detail = upstream_error_message(&text, &account.api_key)
-                    .unwrap_or_else(|| format!("upstream returned HTTP {}", status.as_u16()));
-                // Other maps back to whatever the upstream said; the rest are
-                // remapped so the client sees a class, not a provider quirk.
-                let client_status = if class == UpstreamErrorClass::Other {
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
-                } else {
-                    status_for_class(class)
-                };
-                (
-                    client_status,
-                    format!(
-                        "upstream {} ({}) - {}",
-                        status.as_u16(),
-                        class.as_str(),
-                        detail
-                    ),
-                )
+                status_for_class(class)
             };
             let client_retry = retry_after.or_else(|| state.request.retry_after_for(&provider));
             last_failure = Some(Failure {
                 status: client_status,
                 kind: class,
-                code: unsupported.then_some("unsupported_endpoint"),
-                message,
+                message: format!(
+                    "upstream {} ({}) - {}",
+                    status.as_u16(),
+                    class.as_str(),
+                    detail
+                ),
                 retry_after: client_retry,
             });
 
-            let retryable = !unsupported && should_retry(class, attempt_no, max_attempts);
+            let retryable = should_retry(class, attempt_no, max_attempts);
             let delay = backoff_for(class, attempt_no, retry_after);
             attempt_no += 1;
             if !retryable {
@@ -591,7 +576,7 @@ async fn proxy(
             }
             error_response_retry(
                 failure.status,
-                failure.code.unwrap_or(failure.kind.as_str()),
+                failure.kind.as_str(),
                 &failure.message,
                 failure.retry_after,
             )
@@ -609,9 +594,6 @@ async fn proxy(
 struct Failure {
     status: StatusCode,
     kind: UpstreamErrorClass,
-    /// Overrides the client-facing error code when the class name would
-    /// misdescribe the reason.
-    code: Option<&'static str>,
     message: String,
     retry_after: Option<Duration>,
 }

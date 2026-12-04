@@ -1442,7 +1442,7 @@ async fn responses_non_streaming_json_is_relayed_and_metered() {
 }
 
 #[tokio::test]
-async fn a_provider_without_a_responses_endpoint_is_reported_unsupported() {
+async fn a_provider_without_a_responses_endpoint_is_reported_as_a_bad_request() {
     let (upstream_url, mock) = spawn_mock(MockMode::ResponsesUnsupported).await;
     let fake = fake_backend(&upstream_url);
     let addr = spawn_router(build_router_with(fake.clone())).await;
@@ -1456,24 +1456,28 @@ async fn a_provider_without_a_responses_endpoint_is_reported_unsupported() {
 
     assert_eq!(response.status(), 400);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "unsupported_endpoint");
+    assert_eq!(
+        body["error"]["code"], "bad_request",
+        "a provider 404 is the request's fault, exactly as it is on chat completions: {body}"
+    );
     let message = body["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("mock"),
-        "the message must name the provider: {message}"
+        message.contains("unknown endpoint"),
+        "the provider's own message is what tells the client why: {message}"
     );
     assert!(
-        message.contains("/v1/chat/completions"),
-        "the message must point at the endpoint that works: {message}"
+        message.contains("404"),
+        "the status the provider answered with is part of the report: {message}"
     );
 
     assert_eq!(
         mock.calls.load(Ordering::SeqCst),
         1,
-        "an unsupported endpoint must not be attempted twice"
+        "a request the provider rejected is not retried on another account"
     );
     let failures = fake.failures.lock().unwrap();
     assert_eq!(failures.len(), 1, "the rejected attempt stays in the ledger");
+    assert_eq!(failures[0].class, UpstreamErrorClass::BadRequest);
 }
 
 #[tokio::test]

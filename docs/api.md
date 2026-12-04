@@ -41,10 +41,13 @@ Resend the full input in that case.
 `background: true` answers 400 `unsupported_parameter`: there is no `GET` or
 `DELETE /v1/responses/{id}` here, so a polled response could never be retrieved.
 
-A provider that serves only chat completions answers 404 or 405, and the client
-gets 400 `unsupported_endpoint` naming the provider, with no retry. `/v1/models`
-still tells you which models a provider publishes for the endpoint: its
-`supported_endpoints` field is passed through unchanged.
+A provider 404 or 405 is reported as a 400 bad request carrying that provider's
+own message, exactly as it is on `/v1/chat/completions`, and it is not retried.
+The status alone does not say the endpoint is missing. A provider that just
+served a response answers 404 `previous_response_not_found` for a conversation
+it does not hold, and that answer reaches you unchanged in the same shape.
+`/v1/models` still tells you which models a provider publishes for the endpoint:
+its `supported_endpoints` field is passed through unchanged.
 
 The ledger is the one `/v1/chat/completions` already writes: one row per request,
 `input_tokens` and `output_tokens` in the in/out columns, cached and reasoning

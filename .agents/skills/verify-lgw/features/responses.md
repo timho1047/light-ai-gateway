@@ -17,9 +17,9 @@
   the response.
 - `background: true` is refused with 400 `unsupported_parameter`. There is no
   `GET` or `DELETE /v1/responses/{id}`.
-- A provider that serves only chat completions answers 404 or 405; lgw returns
-  400 `unsupported_endpoint`, names the provider and points at
-  `/v1/chat/completions`, without retrying on another account.
+- A provider 404 or 405 reaches the client as 400 `bad_request` carrying the
+  provider's own message, the same as on `/v1/chat/completions`, without
+  retrying on another account.
 
 ## How to get to it (user POV)
 

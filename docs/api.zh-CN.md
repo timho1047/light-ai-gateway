@@ -34,8 +34,10 @@
 `background: true` 返回 400 `unsupported_parameter`：这里没有 `GET` 或 `DELETE
 /v1/responses/{id}`，轮询出来的 response 也取不回来。
 
-只提供 chat completions 的 provider 会回 404 或 405，客户端拿到 400
-`unsupported_endpoint`，消息里点名是哪家，不会重试。`/v1/models` 仍然能告诉你某个 provider
+provider 回的 404 或 405 一律报成 400 bad request，带上 provider 自己的消息，
+和 `/v1/chat/completions` 上完全一样，也不会重试。只看状态码判断不出「这个端点不存在」：
+刚服务过一轮的 provider，遇到它手上没有的会话会回 404 `previous_response_not_found`，
+这条回复以同样的形状原样到你手上。`/v1/models` 仍然能告诉你某个 provider
 给这个端点发布了哪些模型：它的 `supported_endpoints` 字段原样透传。
 
 账本还是 `/v1/chat/completions` 那一本：一个请求一行，`input_tokens`、`output_tokens` 进
