@@ -1579,12 +1579,14 @@ impl Pool {
     }
 
     /// Replace the sticky binding for a session, used when a switch happens.
+    ///
+    /// Goes through the same binding path as selection so the eviction order
+    /// stays in step and the cap covers every writer: a stored response id is as
+    /// client-controlled as a session header, and inserting past the order let
+    /// it grow the map without limit.
     pub fn rebind(&self, session_key: &str, qualified_id: &str) {
-        self.inner
-            .lock()
-            .unwrap()
-            .sticky
-            .insert(session_key.to_string(), qualified_id.to_string());
+        let mut inner = self.inner.lock().unwrap();
+        bind_sticky(&mut inner, session_key, qualified_id);
     }
 
     /// Restore persisted accounts into the pool. Freshly restored accounts are
@@ -3256,6 +3258,28 @@ mod tests {
                 &[],
             )
             .unwrap();
+        }
+        assert!(
+            p.tracked_sessions() <= MAX_STICKY_SESSIONS,
+            "got {} bindings",
+            p.tracked_sessions()
+        );
+    }
+
+    /// A rebind writes the same untrusted key space, so it is bounded too.
+    ///
+    /// rebind() inserted straight into the map, so nothing ever evicted what it
+    /// wrote: the cap covered a client's session headers and left the other
+    /// writer, the id of every stored response, unbounded. Long ids then grew
+    /// the heap without limit while an equal-sized chat key stayed capped.
+    #[test]
+    fn session_rebinds_are_bounded() {
+        let p = Pool::new(
+            vec![acct("a", "p", vec![cover(100, 0)], AccountState::Active)],
+            &policy(),
+        );
+        for i in 0..(MAX_STICKY_SESSIONS + 64) {
+            p.rebind(&format!("resp:resp_{i}"), "p/a");
         }
         assert!(
             p.tracked_sessions() <= MAX_STICKY_SESSIONS,
