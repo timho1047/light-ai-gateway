@@ -4081,3 +4081,30 @@ fn a_model_weight_scales_the_gate_estimate_but_not_the_price() {
     );
     assert_eq!(weighted_estimate, plain_estimate * Decimal::new(5, 1));
 }
+
+#[test]
+fn a_declared_output_cap_sizes_the_request_estimate() {
+    let fake = fake_backend_with_config(priced_config("http://127.0.0.1:1", 1.0, 2.0));
+    let runtime = fake.runtime();
+    let uncapped = json!({
+        "model": "mock/model",
+        "input": "hello"
+    });
+    let mut capped = uncapped.clone();
+    capped["max_output_tokens"] = json!(32);
+    let mut chat_capped = uncapped.clone();
+    chat_capped["max_tokens"] = json!(32);
+
+    let estimate = |body: &Value| {
+        crate::http::chat::estimate_request_cost(fake.as_ref(), &runtime, "mock", "mock/model", body)
+    };
+    assert_eq!(
+        estimate(&capped),
+        estimate(&chat_capped),
+        "max_output_tokens declares the same cap as max_tokens"
+    );
+    assert!(
+        estimate(&capped) < estimate(&uncapped),
+        "a 32-token cap must price below the 1024-token fallback"
+    );
+}

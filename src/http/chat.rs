@@ -692,7 +692,10 @@ pub(super) fn estimate_request_cost(
     let max_tokens = body
         .get("max_tokens")
         .and_then(Value::as_u64)
-        .or_else(|| body.get("max_completion_tokens").and_then(Value::as_u64));
+        .or_else(|| body.get("max_completion_tokens").and_then(Value::as_u64))
+        // The Responses API names the same cap max_output_tokens. Missing it
+        // reserved the 1024-token fallback for a request that declared far less.
+        .or_else(|| body.get("max_output_tokens").and_then(Value::as_u64));
     let completion = crate::meter::estimate_completion_tokens(max_tokens, prompt);
     let probe = TokenUsage {
         prompt_tokens: prompt,
