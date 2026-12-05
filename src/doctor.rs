@@ -6,7 +6,7 @@
 //! flattened to one short line before they reach either surface.
 
 use crate::config::{Config, QuotaAdapter, SecretRef};
-use crate::quota::probe_for;
+use crate::quota::probe_for_with_plan;
 use crate::secrets::{CredentialStore, LOCAL_KEY_ACCOUNT, LOCAL_KEY_PROVIDER};
 use crate::store;
 use std::collections::{BTreeMap, HashMap};
@@ -238,9 +238,13 @@ pub async fn run(
         }
     }
 
-    let mut targets: HashMap<String, (QuotaAdapter, String)> = HashMap::new();
+    let mut targets: HashMap<String, (QuotaAdapter, String, Option<f64>)> = HashMap::new();
     for (provider, adapter, base) in config.probe_targets() {
-        targets.insert(provider, (adapter, base));
+        let plan_monthly_credits = config
+            .providers
+            .get(&provider)
+            .and_then(|provider| provider.plan_monthly_credits);
+        targets.insert(provider, (adapter, base, plan_monthly_credits));
     }
     if usable.is_empty() {
         report.push(
@@ -253,14 +257,15 @@ pub async fn run(
             let label = format!("{}/{}", account.provider, account.id);
             match targets.get(&account.provider) {
                 None => report.push("probes", Verdict::Skip, format!("{label}: no probe target")),
-                Some((QuotaAdapter::None, _)) => report.push(
+                Some((QuotaAdapter::None, _, _)) => report.push(
                     "probes",
                     Verdict::Fail,
                     format!(
                         "{label}: adapter = none has no quota source, so this account can never leave UNKNOWN"
                     ),
                 ),
-                Some((adapter, base)) => match probe_for(*adapter, base) {
+                Some((adapter, base, plan_monthly_credits)) => {
+                    match probe_for_with_plan(*adapter, base, *plan_monthly_credits) {
                     None => report.push(
                         "probes",
                         Verdict::Skip,
@@ -285,7 +290,8 @@ pub async fn run(
                             ),
                         }
                     }
-                },
+                    }
+                }
             }
         }
     }

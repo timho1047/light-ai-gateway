@@ -174,7 +174,7 @@ impl ErrorSignals {
             }
             Some(408) => UpstreamErrorClass::Timeout,
             Some(500) | Some(502) | Some(503) | Some(529) => UpstreamErrorClass::Overloaded,
-            Some(400) | Some(404) | Some(422) => {
+            Some(400) | Some(404) | Some(405) | Some(422) => {
                 if known_quota {
                     UpstreamErrorClass::QuotaExhausted
                 } else if known_auth {
@@ -296,6 +296,22 @@ mod tests {
         assert_eq!(c, UpstreamErrorClass::BadRequest);
         assert!(!c.retry_same_account());
         assert!(!c.retry_other_account());
+    }
+
+    /// A 405 is the request's fault, not a transient one.
+    ///
+    /// Reading it as Other relayed a raw 405 to the client and let the class
+    /// decide the retry, so an endpoint a provider does not serve was reported
+    /// as an upstream fault. The two surfaces now answer 400 bad_request with
+    /// the provider's own message, and neither retries it.
+    #[test]
+    fn method_not_allowed_is_a_bad_request() {
+        for code in [404u16, 405] {
+            let c = sig(code).classify();
+            assert_eq!(c, UpstreamErrorClass::BadRequest, "HTTP {code}");
+            assert!(!c.retry_other_account(), "HTTP {code} must not rotate");
+            assert!(!c.retry_same_account(), "HTTP {code} must not retry");
+        }
     }
 
     #[test]

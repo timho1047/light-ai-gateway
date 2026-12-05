@@ -205,7 +205,9 @@ pub async fn probe(
         .resolve(creds, provider, account)
         .with_context(|| format!("resolving the credential for {provider}/{account}"))?;
     let chars = key.expose().len();
-    let Some(quota_probe) = crate::quota::probe_for(p.adapter, &p.probe_base()) else {
+    let Some(quota_probe) =
+        crate::quota::probe_for_with_plan(p.adapter, &p.probe_base(), p.plan_monthly_credits)
+    else {
         return Ok(KeyTestOutcome::NoProbe { chars });
     };
     let modelled = crate::domain::Account {

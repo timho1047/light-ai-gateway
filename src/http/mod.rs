@@ -15,7 +15,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-use crate::accounts::{AttemptPlan, PlanError, Reservation};
+use crate::accounts::{AttemptPlan, PlanError, Reservation, SessionKey};
 use crate::config::{Config, ResolvedRoute};
 use crate::domain::{Account, ApiKey, AttemptRecord, RequestRecord, TokenUsage};
 use crate::error::UpstreamErrorClass;
@@ -85,7 +85,7 @@ pub trait RequestBackend: RuntimeSource {
         &self,
         runtime: &Runtime,
         client_model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,
@@ -144,10 +144,18 @@ pub trait RequestBackend: RuntimeSource {
         &self,
         reservation: Reservation,
         usage: &TokenUsage,
-        cost: Decimal,
+        budget_cost: Decimal,
         attempt: AttemptRecord,
         record: RequestRecord,
     );
+
+    /// Bind a stored conversation to the account that can replay it.
+    ///
+    /// A Responses follow-up that names `previous_response_id` only resolves on
+    /// the account that stored the response. Settlement binds the id, and the
+    /// next turn's sticky lookup lands there. A backend with no pool has
+    /// nothing to bind.
+    fn rebind_session(&self, _session_key: &str, _qualified_account: &str) {}
 
     fn record_failure(
         &self,
@@ -365,7 +373,7 @@ impl RequestBackend for GatewayBackend {
         &self,
         runtime: &Runtime,
         client_model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,
@@ -449,12 +457,16 @@ impl RequestBackend for GatewayBackend {
         &self,
         reservation: Reservation,
         usage: &TokenUsage,
-        cost: Decimal,
+        budget_cost: Decimal,
         attempt: AttemptRecord,
         record: RequestRecord,
     ) {
         self.gateway
-            .record_success(reservation, usage, cost, attempt, record);
+            .record_success(reservation, usage, budget_cost, attempt, record);
+    }
+
+    fn rebind_session(&self, session_key: &str, qualified_account: &str) {
+        self.gateway.pool.rebind(session_key, qualified_account);
     }
 
     fn record_failure(
@@ -882,6 +894,7 @@ where
 
     let api = Router::new()
         .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/v1/responses", post(chat::responses))
         .route("/v1/models", get(models::list_models))
         .route("/v1/usage", get(usage::usage))
         .layer(middleware::from_fn_with_state(

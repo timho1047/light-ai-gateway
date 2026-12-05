@@ -9,8 +9,57 @@ in [usage-endpoint.md](usage-endpoint.md).
 
     GET  /                        the operator console (loopback only)
     POST /v1/chat/completions     the proxy: retries, account switching, the usage ledger
+    POST /v1/responses            the same proxy for OpenAI Responses clients
     GET  /v1/models               the models this gateway will serve, described by the provider
     GET  /v1/usage                how much of the pool's allowance is gone, and when it comes back
+
+## Responses API
+
+`POST /v1/responses` is the same proxy for clients that speak the OpenAI
+Responses API. The body goes upstream unchanged and the provider's own response
+is relayed byte for byte, so event names, ids and ordering are the provider's,
+not ours. lgw reads five fields and nothing else:
+
+| Field | What it decides |
+|---|---|
+| `model` | the route, exactly as on `/v1/chat/completions` |
+| `input` | the gate's prompt estimate |
+| `max_output_tokens` | the gate's completion estimate |
+| `stream` | the upstream `Accept` header |
+| `previous_response_id` | which account holds the conversation |
+
+Everything else -- `tools`, `text.format`, `store`, `instructions`, `include` --
+is the provider's business.
+
+A stored response only resolves on the account that created it, so settlement
+binds the new response id to the serving account and the next turn's
+`previous_response_id` lands there. If that account is parked or disabled, the
+next turn is planned on another account, which answers "response not found", and
+the binding stays with the account that holds the conversation for when it comes
+back. A binding evicted from the sticky map behaves the same way. Resend the full
+input for the turn that failed.
+
+A non-empty `previous_response_id` outranks `x-session-id`, `x-session-key`,
+`x-conversation-id` and the body's `user` field on this surface, because the id
+names the account that holds the conversation. `/v1/chat/completions` reads a
+session header first.
+
+`background: true` answers 400 `unsupported_parameter`: there is no `GET` or
+`DELETE /v1/responses/{id}` here, so a polled response could never be retrieved.
+
+A provider 404 or 405 is reported as a 400 bad request carrying that provider's
+own message, exactly as it is on `/v1/chat/completions`, and it is not retried.
+The status alone does not say the endpoint is missing. A provider that just
+served a response answers 404 `previous_response_not_found` for a conversation
+it does not hold, and that answer reaches you unchanged in the same shape.
+`/v1/models` still tells you which models a provider publishes for the endpoint:
+its `supported_endpoints` field is passed through unchanged.
+
+The ledger is the one `/v1/chat/completions` already writes: one row per request,
+`input_tokens` and `output_tokens` in the in/out columns, cached and reasoning
+tokens read from `input_tokens_details` and `output_tokens_details`, and TTFT
+stamped at the first delta. `lgw tail`, `lgw usage`, the console and `/v1/usage`
+need no special case.
 
 ## Authentication
 

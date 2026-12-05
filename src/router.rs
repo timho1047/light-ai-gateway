@@ -4,7 +4,7 @@
 //! pool, the price table, the quota probes, and the database writer, and it is
 //! the only place that decides which pot of money pays for a request.
 
-use crate::accounts::{PlanError, Pool, Reservation};
+use crate::accounts::{PlanError, Pool, Reservation, SessionKey};
 use crate::config::{Config, ResolvedRoute};
 use crate::domain::{Account, AttemptRecord, GateKind, RequestRecord, TokenUsage, now};
 use crate::error::UpstreamErrorClass;
@@ -156,7 +156,7 @@ impl Gateway {
         &self,
         runtime: &Runtime,
         client_model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,
@@ -186,7 +186,7 @@ impl Gateway {
         &self,
         reservation: Reservation,
         usage: &TokenUsage,
-        cost: Decimal,
+        budget_cost: Decimal,
         attempt: AttemptRecord,
         record: RequestRecord,
     ) {
@@ -196,7 +196,7 @@ impl Gateway {
         let provider = reservation.provider.clone();
         let model = reservation.model.clone();
         let tier = reservation.tier.clone();
-        reservation.settle(cost, true);
+        reservation.settle(budget_cost, true);
         self.pool.note_activity();
         self.observe_usage(&provider, &model, tier, usage);
         // Standing contract with the store: persist the ledger after EVERY

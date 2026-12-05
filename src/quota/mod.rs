@@ -78,10 +78,23 @@ pub trait QuotaProbe: Send + Sync {
 /// probe_base_url is pinned from configuration, so credentials never follow a
 /// client-supplied URL to another host.
 pub fn probe_for(adapter: QuotaAdapter, probe_base_url: &str) -> Option<Arc<dyn QuotaProbe>> {
+    probe_for_with_plan(adapter, probe_base_url, None)
+}
+
+/// Build the adapter with the provider's plan metadata, which some quota
+/// endpoints need to turn a remaining balance into a real cap.
+pub fn probe_for_with_plan(
+    adapter: QuotaAdapter,
+    probe_base_url: &str,
+    plan_monthly_credits: Option<f64>,
+) -> Option<Arc<dyn QuotaProbe>> {
     let base = probe_base_url.trim_end_matches('/').to_string();
     match adapter {
         QuotaAdapter::Xkiro => Some(Arc::new(xkiro::XkiroProbe::new(base))),
-        QuotaAdapter::CommandCode => Some(Arc::new(commandcode::CommandCodeProbe::new(base))),
+        QuotaAdapter::CommandCode => Some(Arc::new(commandcode::CommandCodeProbe::with_plan(
+            base,
+            plan_monthly_credits,
+        ))),
         QuotaAdapter::Deepseek => Some(Arc::new(deepseek::DeepseekProbe::new(base))),
         QuotaAdapter::Haoai => Some(Arc::new(haoai::HaoaiProbe::new(base))),
         QuotaAdapter::None => None,

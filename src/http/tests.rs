@@ -1,6 +1,6 @@
 //! Unit tests for the HTTP layer: a mock upstream, a fake backend and the routes.
 
-use super::chat::{Finalizer, RelayStream};
+use super::chat::{Finalizer, RelayStream, Surface};
 use super::*;
 use crate::accounts::{Pool, gate};
 use crate::config::{Config, SecretRef};
@@ -35,6 +35,16 @@ enum MockMode {
     /// calls stream normally, so one mock can hold the first request and serve
     /// the next.
     HoldStream,
+    /// A Responses-API SSE body ending in response.completed.
+    ResponsesStream,
+    /// A non-streaming Responses-API JSON body.
+    ResponsesJson,
+    /// Responses JSON for the first two calls, then the sequence a retried
+    /// follow-up produces: a transient failure on the serving account, and the
+    /// "no such response" a different account answers with.
+    ResponsesFailsOnRetriedFollowUp,
+    /// A provider that serves only /chat/completions: /responses is a 404.
+    ResponsesUnsupported,
 }
 
 /// What a provider answers `GET /models` with. The default is the one model
@@ -176,6 +186,130 @@ fn mock_sse() -> String {
     sse
 }
 
+/// The Responses SSE body a successful streaming response carries. The event
+/// names are part of the bytes the passthrough must preserve.
+fn mock_responses_sse() -> String {
+    let mut sse = String::new();
+    for (event, chunk) in [
+        (
+            "response.created",
+            json!({"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress"},"sequence_number":0}),
+        ),
+        (
+            "response.output_text.delta",
+            json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hello","sequence_number":1}),
+        ),
+        (
+            "response.completed",
+            json!({"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":1}}},"sequence_number":2}),
+        ),
+    ] {
+        sse.push_str("event: ");
+        sse.push_str(event);
+        sse.push_str("\ndata: ");
+        sse.push_str(&chunk.to_string());
+        sse.push_str("\n\n");
+    }
+    sse
+}
+
+/// The non-streaming Responses body, with usage at the top level.
+fn mock_responses_json() -> String {
+    json!({
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "model": "mock/model",
+        "output": [{
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Hello", "annotations": []}]
+        }],
+        "usage": {
+            "input_tokens": 12,
+            "output_tokens": 3,
+            "total_tokens": 15,
+            "input_tokens_details": {"cached_tokens": 4},
+            "output_tokens_details": {"reasoning_tokens": 1}
+        }
+    })
+    .to_string()
+}
+
+async fn mock_responses(
+    State(m): State<Arc<MockUpstream>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    m.bearers.lock().unwrap().push(bearer);
+    m.bodies
+        .lock()
+        .unwrap()
+        .push(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+    let call = m.calls.fetch_add(1, Ordering::SeqCst);
+
+    if m.mode == MockMode::ResponsesFailsOnRetriedFollowUp {
+        // The account that holds the response has a transient failure, so the
+        // request retries onto one that holds nothing, and that account says so
+        // the way a real provider does.
+        match call {
+            1 => {
+                let mut response = Response::new(Body::from(
+                    r#"{"error":{"message":"overloaded","type":"server_error","code":"server_error"}}"#,
+                ));
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                return response;
+            }
+            2 => {
+                let mut response = Response::new(Body::from(
+                    r#"{"error":{"message":"Previous response with id 'resp_1' not found.","type":"invalid_request_error","code":"previous_response_not_found"}}"#,
+                ));
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                return response;
+            }
+            _ => {}
+        }
+    }
+
+    if m.mode == MockMode::ResponsesUnsupported {
+        let mut response = Response::new(Body::from(
+            r#"{"error":{"message":"unknown endpoint","type":"invalid_request_error","code":"not_found"}}"#,
+        ));
+        *response.status_mut() = StatusCode::NOT_FOUND;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        return response;
+    }
+
+    if m.mode == MockMode::ResponsesJson {
+        let mut response = Response::new(Body::from(mock_responses_json()));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        return response;
+    }
+
+    let mut response = Response::new(Body::from(mock_responses_sse()));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+    response
+}
+
 async fn spawn_mock(mode: MockMode) -> (String, Arc<MockUpstream>) {
     spawn_mock_with_catalog(mode, MOCK_CATALOG).await
 }
@@ -220,6 +354,7 @@ async fn spawn_held_mock() -> (
 async fn spawn_mock_state(state: Arc<MockUpstream>) -> (String, Arc<MockUpstream>) {
     let app = Router::new()
         .route("/chat/completions", post(mock_chat))
+        .route("/responses", post(mock_responses))
         .route("/models", get(mock_models))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -251,6 +386,8 @@ struct FakeBackend {
     pool: Pool,
     successes: Mutex<Vec<RecordedSuccess>>,
     failures: Mutex<Vec<RecordedFailure>>,
+    /// Session keys settlement bound to a serving account.
+    rebinds: Mutex<Vec<(String, String)>>,
     /// The last configuration published through the apply seam, if any.
     applied: Mutex<Option<Config>>,
     /// How many times a configuration was published, so a test can prove the
@@ -274,6 +411,7 @@ impl FakeBackend {
             pool,
             successes: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
+            rebinds: Mutex::new(Vec::new()),
             applied: Mutex::new(None),
             applied_count: std::sync::atomic::AtomicUsize::new(0),
             usage: Mutex::new(None),
@@ -289,6 +427,7 @@ impl FakeBackend {
             pool,
             successes: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
+            rebinds: Mutex::new(Vec::new()),
             applied: Mutex::new(None),
             applied_count: std::sync::atomic::AtomicUsize::new(0),
             usage: Mutex::new(None),
@@ -332,7 +471,7 @@ impl RequestBackend for FakeBackend {
         &self,
         runtime: &Runtime,
         client_model: &str,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKey>,
         est_cost: Decimal,
         request_id: &str,
         attempt_no: u32,
@@ -403,16 +542,16 @@ impl RequestBackend for FakeBackend {
         &self,
         reservation: Reservation,
         usage: &TokenUsage,
-        cost: Decimal,
+        budget_cost: Decimal,
         attempt: AttemptRecord,
         record: RequestRecord,
     ) {
         let plan = reservation.plan().clone();
-        reservation.settle(cost, true);
+        reservation.settle(budget_cost, true);
         self.successes.lock().unwrap().push(RecordedSuccess {
             plan,
             usage: usage.clone(),
-            cost,
+            cost: record.cost,
             attempt,
             record,
         });
@@ -436,6 +575,14 @@ impl RequestBackend for FakeBackend {
             class,
             attempt,
         });
+    }
+
+    fn rebind_session(&self, session_key: &str, qualified_account: &str) {
+        self.rebinds
+            .lock()
+            .unwrap()
+            .push((session_key.to_string(), qualified_account.to_string()));
+        self.pool.rebind(session_key, qualified_account);
     }
 }
 
@@ -820,6 +967,14 @@ fn chat_body(stream: bool) -> Value {
         "model": "mock/model",
         "stream": stream,
         "messages": [{"role": "user", "content": "hi"}],
+    })
+}
+
+fn responses_body(stream: bool) -> Value {
+    json!({
+        "model": "mock/model",
+        "stream": stream,
+        "input": "hi",
     })
 }
 
@@ -1242,6 +1397,319 @@ async fn non_streaming_response_usage_is_recorded() {
 }
 
 #[tokio::test]
+async fn responses_stream_is_relayed_byte_for_byte_and_metered() {
+    let (upstream_url, mock) = spawn_mock(MockMode::ResponsesStream).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        text,
+        mock_responses_sse(),
+        "the passthrough must relay the upstream bytes unchanged"
+    );
+
+    wait_for_successes(&fake, 1).await;
+    let successes = fake.successes.lock().unwrap();
+    assert_eq!(successes.len(), 1);
+    let success = &successes[0];
+    assert_eq!(success.record.status, RequestStatus::Ok);
+    assert_eq!(success.usage.prompt_tokens, 12);
+    assert_eq!(success.usage.completion_tokens, 3);
+    assert_eq!(success.usage.cached_tokens, 4);
+    assert_eq!(success.usage.reasoning_tokens, 1);
+    assert!(
+        success.usage.measured,
+        "the terminal event carries the reading"
+    );
+    assert!(
+        success.attempt.ttft_ms.is_some(),
+        "a text delta defines TTFT"
+    );
+    let serving = success.plan.qualified_account();
+    drop(successes);
+    assert_eq!(
+        fake.rebinds.lock().unwrap().as_slice(),
+        [("resp:resp_1".to_string(), serving)],
+        "settlement binds the response id the stream reported"
+    );
+
+    let bodies = mock.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].get("stream_options").is_none(),
+        "the Responses API has no stream_options field"
+    );
+}
+
+#[tokio::test]
+async fn responses_non_streaming_json_is_relayed_and_metered() {
+    let (upstream_url, _mock) = spawn_mock(MockMode::ResponsesJson).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert_eq!(text, mock_responses_json());
+
+    wait_for_successes(&fake, 1).await;
+    let successes = fake.successes.lock().unwrap();
+    assert_eq!(successes[0].record.status, RequestStatus::Ok);
+    assert_eq!(successes[0].usage.prompt_tokens, 12);
+    assert_eq!(successes[0].usage.completion_tokens, 3);
+    assert_eq!(successes[0].usage.cached_tokens, 4);
+    assert!(successes[0].usage.measured);
+}
+
+#[tokio::test]
+async fn a_provider_without_a_responses_endpoint_is_reported_as_a_bad_request() {
+    let (upstream_url, mock) = spawn_mock(MockMode::ResponsesUnsupported).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["error"]["code"], "bad_request",
+        "a provider 404 is the request's fault, exactly as it is on chat completions: {body}"
+    );
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("unknown endpoint"),
+        "the provider's own message is what tells the client why: {message}"
+    );
+    assert!(
+        message.contains("404"),
+        "the status the provider answered with is part of the report: {message}"
+    );
+
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        1,
+        "a request the provider rejected is not retried on another account"
+    );
+    let failures = fake.failures.lock().unwrap();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the rejected attempt stays in the ledger"
+    );
+    assert_eq!(failures[0].class, UpstreamErrorClass::BadRequest);
+}
+
+#[tokio::test]
+async fn a_background_response_is_rejected_before_planning() {
+    let (upstream_url, mock) = spawn_mock(MockMode::ResponsesJson).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+    let mut body = responses_body(false);
+    body["background"] = json!(true);
+
+    let response = reqwest::Client::new()
+        .post(format!("{addr}/v1/responses"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "unsupported_parameter");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 0, "no upstream call");
+    assert_eq!(fake.pool.in_flight_total(), 0, "no account was planned");
+    assert!(fake.successes.lock().unwrap().is_empty());
+    assert!(fake.failures.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_previous_response_id_binds_the_follow_up_to_the_serving_account() {
+    let (upstream_url, _mock) = spawn_mock(MockMode::ResponsesJson).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    first.text().await.unwrap();
+    wait_for_successes(&fake, 1).await;
+    let serving = {
+        let successes = fake.successes.lock().unwrap();
+        successes[0].plan.qualified_account()
+    };
+    assert_eq!(
+        fake.rebinds.lock().unwrap().as_slice(),
+        [("resp:resp_1".to_string(), serving.clone())],
+        "a non-streaming body reports its top-level id at settlement"
+    );
+
+    let mut follow_up = responses_body(false);
+    follow_up["previous_response_id"] = json!("resp_1");
+    let second = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&follow_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    second.text().await.unwrap();
+    wait_for_successes(&fake, 2).await;
+
+    let successes = fake.successes.lock().unwrap();
+    assert_eq!(
+        successes[1].plan.session_key.as_deref(),
+        Some("resp:resp_1"),
+        "the response id keys the follow-up's session"
+    );
+    assert_eq!(
+        successes[1].plan.qualified_account(),
+        serving,
+        "the follow-up stays on the account that stored the response"
+    );
+}
+
+/// The response id names the account that physically holds the conversation.
+/// Keying the follow-up on a session header instead planned a fresh session on
+/// the other account, and the provider answered "response not found" for a
+/// conversation it still had.
+#[tokio::test]
+async fn a_session_header_does_not_move_a_follow_up_off_its_responses_binding() {
+    let (upstream_url, _mock) = spawn_mock(MockMode::ResponsesJson).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    first.text().await.unwrap();
+    wait_for_successes(&fake, 1).await;
+    let serving = {
+        let successes = fake.successes.lock().unwrap();
+        successes[0].plan.qualified_account()
+    };
+
+    let mut follow_up = responses_body(false);
+    follow_up["previous_response_id"] = json!("resp_1");
+    let second = client
+        .post(format!("{addr}/v1/responses"))
+        .header("x-session-id", "sess")
+        .json(&follow_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    second.text().await.unwrap();
+    wait_for_successes(&fake, 2).await;
+
+    let successes = fake.successes.lock().unwrap();
+    assert_eq!(
+        successes[1].plan.session_key.as_deref(),
+        Some("resp:resp_1"),
+        "the stored response id outranks a client session header"
+    );
+    assert_eq!(
+        successes[1].plan.qualified_account(),
+        serving,
+        "the follow-up stays on the account that stored the response"
+    );
+}
+
+/// A retried follow-up must not move the stored conversation.
+///
+/// The binding names the account that physically holds the response. Pointing
+/// it at whatever account a retry reached converts one transient failure into
+/// permanent data loss: every later turn is sent to an account holding nothing,
+/// and the retry that moved it is no longer visible to explain why.
+#[tokio::test]
+async fn a_retried_follow_up_leaves_the_stored_conversation_on_its_account() {
+    let (upstream_url, _mock) = spawn_mock(MockMode::ResponsesFailsOnRetriedFollowUp).await;
+    let fake = fake_backend(&upstream_url);
+    let addr = spawn_router(build_router_with(fake.clone())).await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&responses_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    first.text().await.unwrap();
+    wait_for_successes(&fake, 1).await;
+    let owner = {
+        let successes = fake.successes.lock().unwrap();
+        successes[0].plan.qualified_account()
+    };
+
+    // The follow-up finds its owner overloaded, retries onto the other account,
+    // and that account answers "no such response".
+    let mut follow_up = responses_body(false);
+    follow_up["previous_response_id"] = json!("resp_1");
+    let second = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&follow_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        second.status(),
+        400,
+        "the provider's not-found reaches the client as a bad request"
+    );
+
+    // The next turn of the same conversation must go back to the account that
+    // holds it, which is where the conversation can still be replayed.
+    let mut third = responses_body(false);
+    third["previous_response_id"] = json!("resp_1");
+    let third = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&third)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), 200);
+    third.text().await.unwrap();
+    wait_for_successes(&fake, 2).await;
+    let rebound_to = {
+        let successes = fake.successes.lock().unwrap();
+        successes[1].plan.qualified_account()
+    };
+    assert_eq!(
+        rebound_to, owner,
+        "the binding still names the account that holds the conversation"
+    );
+}
+
+#[tokio::test]
 async fn no_eligible_account_is_429_with_retry_after_and_no_upstream_call() {
     let fake = fake_backend("http://127.0.0.1:1");
     let longest = now() + time::Duration::seconds(300);
@@ -1404,6 +1872,7 @@ async fn dropping_the_relay_records_a_partial_aborted_request() {
         provider_request_id: None,
         currency: "USD".to_string(),
         credit_multiplier: Decimal::ONE,
+        budget_weight: Decimal::ONE,
         coverage: GateClass::Covered,
         attempt_no: 1,
         started_at: now(),
@@ -3791,4 +4260,148 @@ async fn key_mutations_require_the_console_guards() {
         .unwrap();
     assert_ne!(response.status(), 200);
     assert!(fake.credentials.get("mock", "a1").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_model_weight_can_be_added_and_removed_through_apply() {
+    let (addr, fake, path, dir) = apply_router().await;
+    let add = serde_json::json!({
+        "fingerprint": crate::config_doc::fingerprint(APPLY_TOML),
+        "draft": [{
+            "action": "add_model_weight",
+            "provider": "mock",
+            "model": "mock/model",
+            "weight": 0.5
+        }]
+    });
+    let response = client_apply(&addr, &add).await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(on_disk.contains("[providers.mock.model_weights]"));
+    let published = fake.applied.lock().unwrap().clone().expect("published");
+    assert_eq!(published.providers["mock"].model_weights["mock/model"], 0.5);
+
+    let remove = serde_json::json!({
+        "fingerprint": crate::config_doc::fingerprint(&on_disk),
+        "draft": [{
+            "action": "remove_model_weight",
+            "provider": "mock",
+            "model": "mock/model"
+        }]
+    });
+    let response = client_apply(&addr, &remove).await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("model_weights")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_model_weight_scales_the_gate_estimate_but_not_the_price() {
+    let base = priced_config("http://127.0.0.1:1", 1.0, 2.0);
+    let mut weighted = base.clone();
+    weighted
+        .providers
+        .get_mut("mock")
+        .unwrap()
+        .model_weights
+        .insert("mock/model".to_string(), 0.5);
+    let plain = fake_backend_with_config(base);
+    let weighted = fake_backend_with_config(weighted);
+    let body = json!({
+        "model": "mock/model",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let plain_estimate = crate::http::chat::estimate_request_cost(
+        plain.as_ref(),
+        &plain.runtime(),
+        "mock",
+        "mock/model",
+        &body,
+        Surface::ChatCompletions,
+    );
+    let weighted_estimate = crate::http::chat::estimate_request_cost(
+        weighted.as_ref(),
+        &weighted.runtime(),
+        "mock",
+        "mock/model",
+        &body,
+        Surface::ChatCompletions,
+    );
+    assert_eq!(weighted_estimate, plain_estimate * Decimal::new(5, 1));
+}
+
+#[test]
+fn a_declared_output_cap_sizes_the_request_estimate() {
+    let fake = fake_backend_with_config(priced_config("http://127.0.0.1:1", 1.0, 2.0));
+    let runtime = fake.runtime();
+    let uncapped = json!({
+        "model": "mock/model",
+        "input": "hello"
+    });
+    let mut capped = uncapped.clone();
+    capped["max_output_tokens"] = json!(32);
+    // The same body shape, so only the field name differs and the two prompts
+    // match exactly.
+    let mut chat_capped = uncapped.clone();
+    chat_capped["max_tokens"] = json!(32);
+    let mut chat_capped_by_completion_field = uncapped.clone();
+    chat_capped_by_completion_field["max_completion_tokens"] = json!(32);
+
+    let estimate = |body: &Value, surface: Surface| {
+        crate::http::chat::estimate_request_cost(
+            fake.as_ref(),
+            &runtime,
+            "mock",
+            "mock/model",
+            body,
+            surface,
+        )
+    };
+    assert_eq!(
+        estimate(&capped, Surface::Responses),
+        estimate(&chat_capped, Surface::ChatCompletions),
+        "max_output_tokens declares the same cap as max_tokens"
+    );
+    assert!(
+        estimate(&capped, Surface::Responses) < estimate(&uncapped, Surface::Responses),
+        "a 32-token cap must price below the 1024-token fallback"
+    );
+    assert_eq!(
+        estimate(&chat_capped, Surface::ChatCompletions),
+        estimate(&chat_capped_by_completion_field, Surface::ChatCompletions),
+        "max_completion_tokens still caps a chat request"
+    );
+
+    // Each surface reads only its own field. A chat-only max_tokens riding
+    // along in a Responses body is a field the provider ignores, so reading it
+    // shrank the gate to one token and priced a 1000-token request as free.
+    let mut stray = json!({
+        "model": "mock/model",
+        "input": "hello",
+        "max_output_tokens": 1000,
+    });
+    let declared = estimate(&stray, Surface::Responses);
+    stray["max_tokens"] = json!(1);
+    assert_eq!(
+        estimate(&stray, Surface::Responses),
+        declared,
+        "a stray max_tokens must not shrink a Responses estimate"
+    );
+    let mut chat_stray = json!({
+        "model": "mock/model",
+        "input": "hello",
+        "max_tokens": 1000,
+    });
+    let chat_declared = estimate(&chat_stray, Surface::ChatCompletions);
+    chat_stray["max_output_tokens"] = json!(1);
+    assert_eq!(
+        estimate(&chat_stray, Surface::ChatCompletions),
+        chat_declared,
+        "and a stray max_output_tokens must not shrink a chat estimate"
+    );
 }

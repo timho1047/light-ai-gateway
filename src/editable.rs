@@ -88,6 +88,8 @@ pub fn field(path: &[String]) -> Option<FieldPolicy> {
         | ["providers", _, "probe_base_url"]
         | ["providers", _, "currency"] => Some(FieldPolicy::live(ValueKind::String)),
         ["providers", _, "credit_multiplier"] => Some(FieldPolicy::live(ValueKind::Float)),
+        ["providers", _, "plan_monthly_credits"] => Some(FieldPolicy::live(ValueKind::Float)),
+        ["providers", _, "model_weights", _] => Some(FieldPolicy::live(ValueKind::Float)),
         ["providers", _, "allow_metered"] => Some(FieldPolicy::readonly(ValueKind::Boolean)),
         ["providers", _, "accounts", _, "key", ..] => Some(FieldPolicy::secret(ValueKind::String)),
         ["providers", _, "accounts", _, "label"] | ["providers", _, "accounts", _, "currency"] => {

@@ -1,4 +1,9 @@
-//! The OpenAI-compatible chat-completions endpoint and the retry loop.
+//! The OpenAI-compatible completion endpoints and the retry loop.
+//!
+//! `/v1/chat/completions` and `/v1/responses` share this path: the same
+//! routing, retries, limits and ledger, with a different upstream suffix and
+//! meter dialect per surface. The Responses body is forwarded unchanged,
+//! notably without the stream_options flag the chat surface needs.
 //!
 //! Hard rules:
 //!   - An account switch may only happen BEFORE the first byte is written to
@@ -22,11 +27,11 @@ use super::{
     AppState, RequestBackend, error_response, error_response_retry, read_bounded,
     upstream_error_message,
 };
-use crate::accounts::{AttemptPlan, PlanError, Reservation};
+use crate::accounts::{AttemptPlan, PlanError, Reservation, SessionKey};
 use crate::domain::{AttemptRecord, GateClass, RequestRecord, RequestStatus, TokenUsage, now};
 use crate::error::{ErrorSignals, UpstreamErrorClass, parse_error_body, parse_retry_after};
 use crate::runtime::Runtime;
-use crate::sse::{MeterMode, StreamMeter, inject_include_usage};
+use crate::sse::{MeterDialect, MeterMode, StreamMeter, inject_include_usage};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -43,6 +48,30 @@ use time::OffsetDateTime;
 /// Longest backoff the retry loop will sleep. A quota window is handled by
 /// rotating accounts, not by stalling the client for an hour.
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Which OpenAI-compatible endpoint a request arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Surface {
+    ChatCompletions,
+    Responses,
+}
+
+impl Surface {
+    /// The path appended to the provider's base URL.
+    fn upstream_path(self) -> &'static str {
+        match self {
+            Surface::ChatCompletions => "/chat/completions",
+            Surface::Responses => "/responses",
+        }
+    }
+
+    fn dialect(self) -> MeterDialect {
+        match self {
+            Surface::ChatCompletions => MeterDialect::Chat,
+            Surface::Responses => MeterDialect::Responses,
+        }
+    }
+}
 
 /// How long to wait before the next attempt.
 ///
@@ -69,6 +98,23 @@ pub(super) async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
+) -> Response {
+    proxy(state, headers, body, Surface::ChatCompletions).await
+}
+
+pub(super) async fn responses(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(state, headers, body, Surface::Responses).await
+}
+
+async fn proxy(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+    surface: Surface,
 ) -> Response {
     // One snapshot for the whole request: routing, retries, timeouts and the
     // price it settles at all come from the configuration that admitted it.
@@ -104,7 +150,20 @@ pub(super) async fn chat_completions(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let session_key = session_key(&headers, &value);
+    // A background response hands the client an id to poll. Serving that needs
+    // GET and DELETE /v1/responses/{id} and a way to find the account holding
+    // the response, neither of which this gateway has. Reject it before the
+    // pool commits an account or the upstream is called.
+    if surface == Surface::Responses
+        && value.get("background").and_then(Value::as_bool) == Some(true)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "unsupported_parameter",
+            "background responses are not supported: this gateway cannot retrieve a response by id",
+        );
+    }
+    let session_key = session_key(&headers, &value, surface);
     let request_id = uuid::Uuid::new_v4().to_string();
     // Captured outside the retry loop so a total failure can still be recorded.
     let request_started = now();
@@ -127,12 +186,16 @@ pub(super) async fn chat_completions(
         &route.provider,
         &route.model,
         &value,
+        surface,
     );
 
-    // Without this flag the upstream never emits a usage frame and the local
-    // ledger records zero forever, which silently disables cost control.
+    // Without this flag the chat upstream never emits a usage frame and the
+    // local ledger records zero forever, which silently disables cost control.
+    // The Responses API has no such field and needs no injection: its usage
+    // arrives on the terminal event.
     let mut upstream_body = body.clone();
-    if stream
+    if surface == Surface::ChatCompletions
+        && stream
         && inject_include_usage(&mut value)
         && let Ok(bytes) = serde_json::to_vec(&value)
     {
@@ -162,7 +225,7 @@ pub(super) async fn chat_completions(
         let reservation = match state.request.plan(
             &runtime,
             &client_model,
-            session_key.as_deref(),
+            session_key.as_ref(),
             est_cost,
             &request_id,
             attempt_no,
@@ -221,8 +284,9 @@ pub(super) async fn chat_completions(
         };
 
         let url = format!(
-            "{}/chat/completions",
-            account.base_url.trim_end_matches('/')
+            "{}{}",
+            account.base_url.trim_end_matches('/'),
+            surface.upstream_path()
         );
         let started_at = now();
         let started = Instant::now();
@@ -371,6 +435,13 @@ pub(super) async fn chat_completions(
                 &request_id,
             );
 
+            // A 404 or 405 is reported exactly as it is on chat completions: a
+            // bad request carrying the provider's own message. The status alone
+            // does not say the endpoint is missing -- a provider that has just
+            // served a response answers 404 previous_response_not_found for a
+            // conversation it does not hold -- so guessing a missing endpoint
+            // from the status replaced the one fact the client could act on
+            // with a wrong claim.
             let detail = upstream_error_message(&text, &account.api_key)
                 .unwrap_or_else(|| format!("upstream returned HTTP {}", status.as_u16()));
             // Other maps back to whatever the upstream said; the rest are
@@ -423,6 +494,9 @@ pub(super) async fn chat_completions(
         // marked as a truncated stream for missing a terminator that a JSON
         // body never had.
         let is_sse = content_type.contains("text/event-stream");
+        let budget_weight = runtime
+            .config()
+            .budget_weight(&reservation.provider, &reservation.model);
         let finalizer = Finalizer {
             backend: state.request.clone(),
             runtime: runtime.clone(),
@@ -432,6 +506,7 @@ pub(super) async fn chat_completions(
             provider_request_id,
             currency: account.currency.clone(),
             credit_multiplier: account.credit_multiplier,
+            budget_weight,
             coverage,
             attempt_no,
             started_at,
@@ -439,8 +514,8 @@ pub(super) async fn chat_completions(
             status_code: status.as_u16(),
         };
         let meter = match mode {
-            MeterMode::Sse => StreamMeter::sse(),
-            MeterMode::Json => StreamMeter::json(),
+            MeterMode::Sse => StreamMeter::sse_with(surface.dialect()),
+            MeterMode::Json => StreamMeter::json_with(surface.dialect()),
         };
         let idle_timeout = Duration::from_secs(runtime.config().policy.idle_timeout_secs.max(1));
         let relay = RelayStream {
@@ -478,7 +553,7 @@ pub(super) async fn chat_completions(
                 state.request.record_failed_request(RequestRecord {
                     request_id: request_id.clone(),
                     ts: request_started,
-                    session_key: session_key.clone(),
+                    session_key: session_key.as_ref().map(|key| key.value().to_string()),
                     client_model: client_model.clone(),
                     provider: plan.provider.clone(),
                     account_id: plan.account_id.clone(),
@@ -602,39 +677,74 @@ fn record_attempt_failure(
     backend.record_failure(reservation, class, retry_after, None, attempt);
 }
 
-fn estimate_request_cost(
+/// The output cap the request declared, in the field its surface reads.
+///
+/// Each surface has its own field and ignores the others, so reading all three
+/// let a chat-only max_tokens shrink a Responses estimate: a request declaring a
+/// 1000-token output and a stray max_tokens of 1 was priced as a one-token
+/// answer, which hands the hard gate a request that looks almost free.
+fn declared_cap(body: &Value, surface: Surface) -> Option<u64> {
+    let fields: &[&str] = match surface {
+        Surface::ChatCompletions => &["max_tokens", "max_completion_tokens"],
+        Surface::Responses => &["max_output_tokens"],
+    };
+    fields
+        .iter()
+        .find_map(|name| body.get(*name).and_then(Value::as_u64))
+}
+
+pub(super) fn estimate_request_cost(
     backend: &dyn RequestBackend,
     runtime: &Runtime,
     provider: &str,
     model: &str,
     body: &Value,
+    surface: Surface,
 ) -> Decimal {
     let prompt = crate::meter::estimate_prompt_tokens(body);
-    let max_tokens = body
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| body.get("max_completion_tokens").and_then(Value::as_u64));
-    let completion = crate::meter::estimate_completion_tokens(max_tokens, prompt);
+    let completion = crate::meter::estimate_completion_tokens(declared_cap(body, surface), prompt);
     let probe = TokenUsage {
         prompt_tokens: prompt,
         completion_tokens: completion,
         ..Default::default()
     };
     let tier = backend.tier_at(runtime, provider, model);
-    backend
+    // The gate is denominated in provider budget units, not necessarily USD:
+    // Command Code's model weights say how many plan credits one USD consumes.
+    let raw = backend
         .estimate_cost(runtime, provider, model, &tier, &probe, Decimal::ONE)
         // One shared definition of "unknown model" across the whole request
         // path: two different fallback constants would mean the gate and the
         // finalizer disagreed about what a request costs.
-        .unwrap_or_else(|| crate::meter::conservative_estimate(&probe, Decimal::ONE))
+        .unwrap_or_else(|| crate::meter::conservative_estimate(&probe, Decimal::ONE));
+    raw * runtime.config().budget_weight(provider, model)
 }
 
-fn session_key(headers: &HeaderMap, body: &Value) -> Option<String> {
+/// The conversation key for a request, and what a moved key would cost.
+///
+/// The kind travels with the key because the two are not interchangeable: a
+/// client's label may follow a retry to another account at the cost of a cache
+/// miss, while a stored conversation must stay where it is.
+fn session_key(headers: &HeaderMap, body: &Value, surface: Surface) -> Option<SessionKey> {
+    // A stored Response only resolves on the account that created it. On this
+    // surface the id therefore outranks every client label: keying the
+    // follow-up on a session header planned a fresh session on another account,
+    // and the provider answered "response not found" for a conversation that
+    // was still there.
+    if surface == Surface::Responses
+        && let Some(id) = body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    {
+        return Some(SessionKey::ownership(response_session_key(id)));
+    }
     for name in ["x-session-id", "x-session-key", "x-conversation-id"] {
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
             let value = value.trim();
             if !value.is_empty() {
-                return Some(value.to_string());
+                return Some(SessionKey::affinity(value));
             }
         }
     }
@@ -642,7 +752,15 @@ fn session_key(headers: &HeaderMap, body: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(SessionKey::affinity)
+}
+
+/// The sticky-map key for a stored Response.
+///
+/// The prefix keeps a response id from colliding with a client's session
+/// header, which is an opaque string of the client's choosing.
+fn response_session_key(response_id: &str) -> String {
+    format!("resp:{response_id}")
 }
 
 fn provider_request_id(headers: &HeaderMap) -> Option<String> {
@@ -676,6 +794,8 @@ pub(super) struct Finalizer {
     pub(super) provider_request_id: Option<String>,
     pub(super) currency: String,
     pub(super) credit_multiplier: Decimal,
+    /// Plan credits consumed per unit of the account's billing currency.
+    pub(super) budget_weight: Decimal,
     pub(super) coverage: GateClass,
     pub(super) attempt_no: u32,
     pub(super) started_at: OffsetDateTime,
@@ -760,6 +880,7 @@ impl RelayStream {
             crate::meter::compute_tps(result.usage.completion_tokens, first, Instant::now())
         });
         let billed = self.bytes_sent > 0 || result.usage.measured;
+        let budget_cost = cost * f.budget_weight;
 
         let attempt = AttemptRecord {
             request_id: f.request_id.clone(),
@@ -795,8 +916,17 @@ impl RelayStream {
             retries: f.attempt_no.saturating_sub(1),
             provider_request_id: f.provider_request_id.clone(),
         };
+        // A stored Response only resolves on the account that created it: bind
+        // the id while the reservation still names that account, so the next
+        // turn's previous_response_id lands here through the sticky map.
+        if let Some(response_id) = result.response_id.as_deref() {
+            f.backend.rebind_session(
+                &response_session_key(response_id),
+                &f.reservation.qualified_account(),
+            );
+        }
         f.backend
-            .record_success(f.reservation, &result.usage, cost, attempt, record);
+            .record_success(f.reservation, &result.usage, budget_cost, attempt, record);
     }
 }
 
